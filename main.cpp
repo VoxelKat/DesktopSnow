@@ -540,6 +540,9 @@ static void toggleAutostart() {
 
 static HANDLE appMutex;
 static bool updating = false;
+static bool silentCheck = false;  // automatic check, do not show messages
+static int checkTries = 0;
+const UINT_PTR CHECK_TIMER = 1;
 
 static int ask(const wchar_t* key, UINT flags) {
     return MessageBoxW(nullptr, tr(key), tr(L"tray"), flags | MB_TOPMOST | MB_SETFOREGROUND);
@@ -595,7 +598,32 @@ static void showMenu(HWND h) {
     if (cmd >= 100 && cmd - 100 < (int)codes.size()) { setLang(codes[cmd - 100]); updateTip(); }
 }
 
+// Windows notification near the clock
+static void notifyUpdate() {
+    NOTIFYICONDATAW n = nid;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_INFO;
+    lstrcpynW(n.szInfoTitle, (std::wstring(tr(L"tray")) + L" " + newTag).c_str(), 64);
+    lstrcpynW(n.szInfo, tr(L"up_note"), 256);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+static void autoCheck(HWND h) {
+    KillTimer(h, CHECK_TIMER);
+    if (updating) return;
+    updating = silentCheck = true;
+    checkTries++;
+    CloseHandle(CreateThread(nullptr, 0, checkThread, nullptr, 0, nullptr));
+}
+
 static void onChecked(WPARAM result) {
+    if (silentCheck) {
+        silentCheck = updating = false;
+        if (result == 2) notifyUpdate();
+        // no internet yet (PC just started): try again in one minute
+        if (result == 0 && checkTries < 5) SetTimer(updateWindow, CHECK_TIMER, 60000, nullptr);
+        return;
+    }
     if (result == 2 && ask(L"up_ask", MB_YESNO | MB_ICONQUESTION) == IDYES) {
         CloseHandle(CreateThread(nullptr, 0, downloadThread, nullptr, 0, nullptr));
         return;
@@ -619,6 +647,12 @@ static void onDownloaded(WPARAM ok) {
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TRAY && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP)) { showMenu(h); return 0; }
     if (msg == WM_CLOSE) { PostQuitMessage(0); return 0; }  // the installer asks us to close
+    if (msg == WM_TIMER && wp == CHECK_TIMER) { autoCheck(h); return 0; }
+    if (msg == WM_TRAY && LOWORD(lp) == NIN_BALLOONUSERCLICK && !updating) {  // click on notification
+        updating = true;
+        onChecked(2);
+        return 0;
+    }
     if (msg == WM_CHECKED) { onChecked(wp); return 0; }
     if (msg == WM_DOWNLOADED) { onDownloaded(wp); return 0; }
     if (msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA)) rebuild = true;
@@ -659,6 +693,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     lstrcpynW(nid.szTip, tr(L"tray"), 128);
     updateWindow = main;
     Shell_NotifyIconW(NIM_ADD, &nid);
+    // check for new version 10 seconds after start (not for local test builds)
+    if (std::wstring(APP_VERSION) != L"v0.0.0") SetTimer(main, CHECK_TIMER, 10000, nullptr);
     GetCursorPos(&lastMouse);
 
     LARGE_INTEGER freq, prev, now;
