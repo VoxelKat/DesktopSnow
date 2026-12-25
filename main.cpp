@@ -332,12 +332,13 @@ static void buildOverlays() {
     rebuild = overlays.empty();
 }
 
-static void updateOpen(Surface& s, const std::vector<Win>& wins, size_t above) {
+// snow can lie only where the desktop is above the edge, not another window
+static void updateOpen(Surface& s, const std::vector<Win>& wins, size_t self) {
     for (size_t i = 0; i < s.h.size(); i++) {
         POINT p = { (LONG)(s.left + std::min(i * CELL, s.width - 1)), (LONG)s.top - 2 };
         bool open = true;
-        for (size_t j = 0; j < above && open; j++)
-            if (PtInRect(&wins[j].rc, p)) open = false;
+        for (size_t j = 0; j < wins.size() && open; j++)
+            if (j != self && PtInRect(&wins[j].rc, p)) open = false;
         s.open[i] = open;
     }
 }
