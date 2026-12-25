@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commctrl.h>
 #include <string>
 #include "update.h"
 
@@ -15,6 +16,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
+// new style of buttons and checkbox
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #endif
 
 static const wchar_t* UNINSTALL_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DesktopSnow";
@@ -22,6 +25,33 @@ static const wchar_t* UNINSTALL_KEY = L"Software\\Microsoft\\Windows\\CurrentVer
 static bool ukrainian() { return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_UKRAINIAN; }
 static int say(const wchar_t* uk, const wchar_t* en, UINT flags) {
     return MessageBoxW(nullptr, ukrainian() ? uk : en, L"Snow Setup", flags | MB_TOPMOST);
+}
+
+// install question with a checkbox for the desktop shortcut
+static bool askInstall(bool& desktop) {
+    typedef HRESULT(WINAPI* DialogFn)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+    HMODULE lib = LoadLibraryW(L"comctl32.dll");
+    DialogFn dialog = lib ? (DialogFn)(void*)GetProcAddress(lib, "TaskDialogIndirect") : nullptr;
+    bool uk = ukrainian();
+    TASKDIALOGCONFIG c = {};
+    c.cbSize = sizeof(c);
+    c.pszWindowTitle = L"Snow Setup";
+    c.pszMainInstruction = uk ? L"Встановити Desktop Snow?" : L"Install Desktop Snow?";
+    c.pszContent = uk ? L"Буде завантажена остання версія." : L"The newest version will be downloaded.";
+    c.pszVerificationText = uk ? L"Створити ярлик на робочому столі" : L"Create a desktop shortcut";
+    c.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON;
+    c.dwFlags = TDF_VERIFICATION_FLAG_CHECKED | TDF_ALLOW_DIALOG_CANCELLATION;
+    int button = 0;
+    BOOL checked = TRUE;
+    if (dialog && SUCCEEDED(dialog(&c, &button, nullptr, &checked))) {
+        desktop = checked != FALSE;
+        return button == IDYES;
+    }
+    // simple questions if the new dialog is not available
+    if (say(L"Встановити Desktop Snow? Буде завантажена остання версія.",
+            L"Install Desktop Snow? The newest version will be downloaded.", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+    desktop = say(L"Створити ярлик на робочому столі?", L"Create a desktop shortcut?", MB_YESNO | MB_ICONQUESTION) == IDYES;
+    return true;
 }
 
 static std::wstring folder(int id) {
@@ -61,7 +91,7 @@ static void setText(HKEY k, const wchar_t* name, const std::wstring& v) {
     RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
 }
 
-static bool install(const std::wstring& dir) {
+static bool install(const std::wstring& dir, bool desktop) {
     if (!downloadAndUnpack(std::wstring(L"/") + GITHUB_REPO + L"/releases/latest/download/Snow.zip")) return false;
     std::wstring fresh = updateDir + L"\\Snow.exe", exe = dir + L"\\Snow.exe";
     if (GetFileAttributesW(fresh.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
@@ -80,7 +110,9 @@ static bool install(const std::wstring& dir) {
     std::wstring uninstaller = dir + L"\\Uninstall.exe";
     CopyFileW(exePath().c_str(), uninstaller.c_str(), FALSE);
     shortcut(folder(CSIDL_PROGRAMS) + L"\\Snow.lnk", exe, dir);
-    shortcut(folder(CSIDL_DESKTOPDIRECTORY) + L"\\Snow.lnk", exe, dir);
+    std::wstring link = folder(CSIDL_DESKTOPDIRECTORY) + L"\\Snow.lnk";
+    if (desktop) shortcut(link, exe, dir);
+    else DeleteFileW(link.c_str());  // remove the old one, if there was one
 
     HKEY k;  // so it is visible in Windows "Installed apps"
     if (RegCreateKeyExW(HKEY_CURRENT_USER, UNINSTALL_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
@@ -121,13 +153,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR args, int) {
     if (local.empty()) return 1;
     std::wstring dir = local + L"\\Programs\\DesktopSnow";  // no admin rights needed
 
+    bool desktop = true;
     if (std::wstring(args) == L"/uninstall") uninstall(dir);
-    else if (say(L"Встановити Desktop Snow? Буде завантажена остання версія.",
-                 L"Install Desktop Snow? The newest version will be downloaded.", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-        if (!install(dir))
-            say(L"Не вдалося встановити. Перевірте інтернет і спробуйте ще раз.",
-                L"Install failed. Check the internet and try again.", MB_ICONWARNING);
-    }
+    else if (askInstall(desktop) && !install(dir, desktop))
+        say(L"Не вдалося встановити. Перевірте інтернет і спробуйте ще раз.",
+            L"Install failed. Check the internet and try again.", MB_ICONWARNING);
     CoUninitialize();
     return 0;
 }
