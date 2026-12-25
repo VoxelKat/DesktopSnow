@@ -1,0 +1,16 @@
+name=English
+tray=Snow
+pause=Pause
+snow_low=Little snow
+snow_mid=Medium
+snow_high=A lot of snow
+clear=Remove all snow
+autostart=Start with Windows
+language=Language
+lang_auto=Auto (Windows language)
+update=Check for updates
+exit=Exit
+running=Snow is already running. Close it with the icon near the clock.
+up_latest=You have the newest version.
+up_ask=New version found. Download and install it now?
+up_fail=Update failed. Check the internet and try again.

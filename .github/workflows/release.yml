@@ -1,0 +1,32 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, for example v1.0.0"
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write version
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^v\d+\.\d+\.\d+$') { throw "Use format v1.0.0" }
+          Set-Content version.h "#pragma once`n#define APP_VERSION L`"$env:VERSION`""
+      - name: Build
+        shell: cmd
+        run: build.bat
+      - name: Pack and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive -Path Snow.exe, lang -DestinationPath Snow.zip
+          gh release create $env:VERSION Snow.zip SnowSetup.exe --title $env:VERSION --generate-notes --target $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Release failed" }
