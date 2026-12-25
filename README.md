@@ -15,7 +15,12 @@ Get [SnowSetup.exe](https://github.com/VoxelKat/DesktopSnow/releases/latest/down
 Windows may say it is not safe, because I don't have a digital signature.
 Press "More info" and "Run anyway". The code is all here if you want to check it.
 
-Settings are in the snowflake icon near the clock. There is also "Check for updates".
+Right click the snowflake near the clock and open Settings. You can change snow amount, speed, size, wind and more.
+There is also "Check for updates".
+
+Snow also lies on desktop icons and taskbar icons.
+Hold Ctrl + Alt and the left mouse button to make a snowball, then release to throw it.
+If you don't want snow on some program, add it to the list in Settings. Its window gets a hot wire.
 
 ## Your language
 

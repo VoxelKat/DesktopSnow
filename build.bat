@@ -23,7 +23,7 @@ if errorlevel 1 (
   echo Compiler not found. See README.md
   goto fail
 )
-g++ -std=c++17 -O2 -municode -mwindows -static main.cpp -o Snow.exe -ld2d1 -ld3d11 -ldxgi -ldcomp -lwinhttp -ldwmapi -lshell32 -lgdi32 -ladvapi32 -luuid -ldxguid
+g++ -std=c++17 -O2 -municode -mwindows -static main.cpp -o Snow.exe -ld2d1 -ld3d11 -ldxgi -ldcomp -lwinhttp -ldwmapi -lole32 -loleaut32 -lcomctl32 -lshlwapi -lshell32 -lgdi32 -ladvapi32 -luuid -ldxguid
 if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -municode -mwindows -static setup.cpp -o SnowSetup.exe -lwinhttp -lshell32 -lole32 -ladvapi32 -luuid
 if errorlevel 1 goto fail

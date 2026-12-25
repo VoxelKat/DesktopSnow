@@ -41,6 +41,9 @@ exit /b 0</Command>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClInclude Include="config.h" />
+    <ClInclude Include="settings.h" />
+    <ClInclude Include="things.h" />
+    <ClInclude Include="ui.h" />
     <ClInclude Include="lang.h" />
     <ClInclude Include="update.h" />
     <ClInclude Include="version.h" />
