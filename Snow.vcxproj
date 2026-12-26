@@ -44,6 +44,7 @@ exit /b 0</Command>
     <ClInclude Include="config.h" />
     <ClInclude Include="gui.h" />
     <ClInclude Include="balls.h" />
+    <ClInclude Include="eggs.h" />
     <ClInclude Include="fun.h" />
     <ClInclude Include="settings.h" />
     <ClInclude Include="things.h" />

@@ -201,6 +201,9 @@ struct Ball {
     float x, y, vx, vy, r, angle, rest;  // rest = seconds it lies without moving
     unsigned seed;                       // shape of the lumps
     bool resting;
+    int kind;              // 0 normal, 1 thrown by the snowman, 2 caught from him
+    bool thrown, passed;   // passed = it flew close to the snowman
+    unsigned on;           // seed of the ball under this one
 };
 static std::vector<Ball> balls;
 static Ball inHand = {};           // ball that the mouse pushes or holds
@@ -233,6 +236,7 @@ static bool initGraphics() {
 }
 
 #include "fun.h"
+#include "eggs.h"
 
 struct Overlay {
     HMONITOR mon = nullptr;
@@ -421,6 +425,7 @@ struct Overlay {
     void drawBall(const Ball& b) {
         static const int N = 16;  // static, so MSVC allows it in a lambda
         unsigned c = cfg.rainbow ? 0xFFFFFF : cfg.color;
+        if (b.kind) c = mix(c, 0x7FC8FF, 0.4f);  // the snowman's ball is a bit blue
         auto hash = [&](int i) { return noise((float)i, b.seed); };
         auto point = [&](float a, float d) {
             return D2D1::Point2F(b.x - area.left + std::cos(a + b.angle) * d, b.y - area.top + std::sin(a + b.angle) * d);
@@ -465,8 +470,11 @@ struct Overlay {
         dc->BeginDraw();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        drawAurora(dc.Get(), paint.Get(), (float)(area.right - area.left), (float)(area.bottom - area.top));
+        drawMade(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
         if (snowman.mon == mon || scarf.alive)  // before the snow, so snow covers his feet
             drawSnowman(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
+        if (snowman.mon == mon) drawFlag(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
         for (Surface* s : surfaces) {
             if (s->heat >= 0) drawWire(*s);
             drawSurface(*s);
@@ -476,7 +484,7 @@ struct Overlay {
             float x = f.x - area.left, y = f.y - area.top;
             if (y < -10) continue;
             dc->SetTransform(D2D1::Matrix3x2F::Scale(f.r * cfg.size / 100.0f, f.r * cfg.size / 100.0f) * D2D1::Matrix3x2F::Translation(x, y));
-            dc->FillEllipse(e, cfg.rainbow ? rainbow[f.color].Get() : flakeBrush.Get());
+            dc->FillEllipse(e, cfg.rainbow || aurora > 0 ? rainbow[f.color].Get() : flakeBrush.Get());
         }
         drawBalls();
         drawFireworks(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
@@ -761,6 +769,9 @@ static bool step(float dt, const std::vector<Win>& wins) {
         onWindows.clear();
         onThings.clear();
         forgetBalls();
+        made.clear();
+        buckets.clear();
+        flagTime = aurora = 0;
         rockets.clear();
         sparks.clear();
         snowman.alive = scarf.alive = false;
@@ -812,6 +823,14 @@ static bool step(float dt, const std::vector<Win>& wins) {
     newYear(active, dt);
     updateFireworks(dt);
     updateScarf(dt);
+    updateBuckets(dt);
+    updateMade([&](float x) -> std::vector<Flake>& {
+        for (Overlay* o : active)
+            if (x >= o->area.left && x < o->area.right) return o->flakes;
+        return active[0]->flakes;
+    }, wins);
+    flagTime = std::max(0.0f, flagTime - dt);
+    aurora = std::max(0.0f, aurora - dt);
 
     for (Overlay* o : active) {
         std::vector<Surface*> here;
@@ -855,6 +874,7 @@ static HANDLE appMutex;
 static bool updating = false;
 static bool silentCheck = false;  // automatic check, do not show messages
 static int checkTries = 0;
+static std::wstring toldTag;  // we show one notification for one version
 // window inside settings: 0 none, 1 checking, 2 new version, 3 newest, 4 failed, 5 downloading
 static int updDialog = 0;
 const UINT_PTR CHECK_TIMER = 1, PICK_TIMER = 2;
@@ -940,6 +960,8 @@ static void showMenu(HWND h) {
         onWindows.clear();
         onThings.clear();
         forgetBalls();
+        made.clear();
+        buckets.clear();
         for (auto& o : overlays) std::fill(o->ground.h.begin(), o->ground.h.end(), 0.0f);
         LeaveCriticalSection(&frameLock);
     }
@@ -958,7 +980,7 @@ static void notifyUpdate() {
 
 static void autoCheck(HWND h) {
     KillTimer(h, CHECK_TIMER);
-    if (updating) return;
+    if (updating) { SetTimer(h, CHECK_TIMER, 60000, nullptr); return; }
     updating = silentCheck = true;
     checkTries++;
     CloseHandle(CreateThread(nullptr, 0, checkThread, nullptr, 0, nullptr));
@@ -971,11 +993,15 @@ static void showUpdate(int what) {
 }
 
 static void onChecked(WPARAM result) {
+    // next check: in one minute if there is no internet yet (PC just started), else in 3 hours
+    if (result != 0) checkTries = 0;
+    SetTimer(updateWindow, CHECK_TIMER, result == 0 && checkTries < 5 ? 60000 : 3 * 60 * 60 * 1000, nullptr);
     if (silentCheck) {
         silentCheck = updating = false;
-        if (result == 2) notifyUpdate();
-        // no internet yet (PC just started): try again in one minute
-        if (result == 0 && checkTries < 5) SetTimer(updateWindow, CHECK_TIMER, 60000, nullptr);
+        if (result == 2 && toldTag != newTag) {
+            toldTag = newTag;
+            notifyUpdate();
+        }
         return;
     }
     showUpdate(result == 2 ? 2 : result == 1 ? 3 : 4);
