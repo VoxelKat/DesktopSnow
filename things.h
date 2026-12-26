@@ -1,5 +1,5 @@
 #pragma once
-// Finds desktop icons and taskbar buttons, so snow can lie on them.
+// Finds desktop icons, so snow can lie on them.
 // It works in its own thread because Windows answers slowly sometimes.
 #include <windows.h>
 #include <shlobj.h>
@@ -144,6 +144,7 @@ static void findIcons(std::vector<Thing>& out, std::map<unsigned long long, Thin
     }
 }
 
+// Snow on program buttons of the taskbar. Icons near the clock are skipped
 static void findTaskbar(IUIAutomation* ui, std::vector<Thing>& out) {
     using Microsoft::WRL::ComPtr;
     VARIANT v;
@@ -160,6 +161,10 @@ static void findTaskbar(IUIAutomation* ui, std::vector<Thing>& out) {
             if (FAILED(ui->ElementFromHandle(bar, &root)) || !root) continue;
             if (FAILED(root->FindAll(TreeScope_Descendants, isButton.Get(), &list)) || !list) continue;
             float k = dpiScale(bar);
+            RECT barRect = {}, tray = {};
+            GetWindowRect(bar, &barRect);
+            HWND notify = FindWindowExW(bar, nullptr, L"TrayNotifyWnd", nullptr);
+            long clockStart = notify && GetWindowRect(notify, &tray) ? tray.left : barRect.right - (long)(230 * k);
             int n = 0;
             list->get_Length(&n);
             for (int i = 0; i < n && i < 100; i++) {
@@ -168,6 +173,7 @@ static void findTaskbar(IUIAutomation* ui, std::vector<Thing>& out) {
                 if (FAILED(list->GetElement(i, &e)) || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
                 float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
                 if (w < 34 * k || w > 250 * k || h < 30 * k) continue;
+                if ((r.left + r.right) / 2 >= clockStart) continue;  // internet, sound, clock...
                 Thing t = {};
                 t.width = 28 * k;
                 t.left = (r.left + r.right) / 2.0f - t.width / 2;
@@ -188,9 +194,9 @@ static void findTaskbar(IUIAutomation* ui, std::vector<Thing>& out) {
 
 static DWORD WINAPI thingsThread(void*) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::map<unsigned long long, Thing> cache;
     Microsoft::WRL::ComPtr<IUIAutomation> ui;
     CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ui));
-    std::map<unsigned long long, Thing> cache;
     for (;;) {
         std::vector<Thing> now;
         if (cfg.icons) findIcons(now, cache);

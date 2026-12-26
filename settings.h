@@ -8,7 +8,11 @@
 struct Settings {
     // sliders, all in percent. 100 = default
     int amount = 100, speed = 100, size = 100, height = 100, wind = 100, uneven = 100, brush = 100, shake = 100;
-    int icons = 1, taskbar = 1, balls = 1;
+    int icons = 1, taskbar = 1, balls = 1, rainbow = 0;
+    int color = 0xFFFFFF; // snow color
+    int theme = 0;        // 0 auto, 1 light, 2 dark
+    int on = 1;          // snow is on
+    int hotkey = 0x0653; // Ctrl + Alt + S
     std::set<std::wstring> exclude;  // program names like "discord.exe"
 };
 static Settings cfg;
@@ -20,7 +24,10 @@ static const Field sliders[] = {
     { L"height", &cfg.height, 20, 250 }, { L"wind", &cfg.wind, 0, 300 },   { L"uneven", &cfg.uneven, 0, 180 },
     { L"brush", &cfg.brush, 40, 250 },   { L"shake", &cfg.shake, 0, 300 },
 };
-static const Field checks[] = { { L"icons", &cfg.icons, 0, 1 }, { L"taskbar", &cfg.taskbar, 0, 1 }, { L"balls", &cfg.balls, 0, 1 } };
+static const Field checks[] = { { L"icons", &cfg.icons, 0, 1 }, { L"taskbar", &cfg.taskbar, 0, 1 }, { L"balls", &cfg.balls, 0, 1 },
+                               { L"rainbow", &cfg.rainbow, 0, 1 } };
+static const Field hidden[] = { { L"on", &cfg.on, 0, 1 }, { L"hotkey", &cfg.hotkey, 0, 0xFFFF },
+                               { L"color", &cfg.color, 0, 0xFFFFFF }, { L"theme", &cfg.theme, 0, 2 } };
 
 static void loadSettings() {
     auto read = [](const Field& f) {
@@ -30,6 +37,7 @@ static void loadSettings() {
     };
     for (const Field& f : sliders) read(f);
     for (const Field& f : checks) read(f);
+    for (const Field& f : hidden) read(f);
     static wchar_t text[8192];
     DWORD size = sizeof(text);
     if (RegGetValueW(HKEY_CURRENT_USER, APP_KEY, L"Exclude", RRF_RT_REG_SZ, nullptr, text, &size) == ERROR_SUCCESS) {
@@ -52,6 +60,7 @@ static void saveSettings() {
     };
     for (const Field& f : sliders) write(f);
     for (const Field& f : checks) write(f);
+    for (const Field& f : hidden) write(f);
     std::wstring all;
     for (const std::wstring& e : cfg.exclude) all += e + L"|";
     RegSetValueExW(k, L"Exclude", 0, REG_SZ, (const BYTE*)all.c_str(), (DWORD)((all.size() + 1) * sizeof(wchar_t)));

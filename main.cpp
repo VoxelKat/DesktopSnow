@@ -14,6 +14,7 @@
 #include <dcomp.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -25,6 +26,7 @@
 #include "update.h"
 #include "settings.h"
 #include "things.h"
+#include "gui.h"
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -52,6 +54,7 @@ struct Win {
     RECT rc;
     HMONITOR mon;
     bool full;  // window is full screen
+    bool popup; // menu or tooltip: covers snow, but gets no snow
 };
 
 static BOOL CALLBACK EnumProc(HWND h, LPARAM param) {
@@ -59,26 +62,43 @@ static BOOL CALLBACK EnumProc(HWND h, LPARAM param) {
     if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
-    if (pid == GetCurrentProcessId() && h != settingsWnd) return TRUE;  // our settings window also gets snow
+    if (pid == GetCurrentProcessId() && h != settingsWnd) {  // our settings window also gets snow
+        wchar_t own[16] = L"";
+        GetClassNameW(h, own, 16);
+        if (wcscmp(own, L"#32768") && wcscmp(own, L"#32770")) return TRUE;  // but our menus still cover snow
+    }
     int cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
     LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
-    if (ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;  // skip overlays
-    if (GetWindowTextLengthW(h) == 0) return TRUE;
-    wchar_t cls[64] = L"";
-    GetClassNameW(h, cls, 64);
+    if (ex & WS_EX_TRANSPARENT) return TRUE;  // click-through overlays
+    wchar_t cls[96] = L"";
+    GetClassNameW(h, cls, 96);
     std::wstring c = cls;
     if (c == L"Progman" || c == L"WorkerW" || c == L"Shell_TrayWnd" || c == L"Shell_SecondaryTrayWnd") return TRUE;
+    // GetWindowTextLength of our own window would wait for the other thread, so we do not call it
+    bool normal = !(ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) &&
+                  (pid == GetCurrentProcessId() ? h == settingsWnd : GetWindowTextLengthW(h) != 0);
+    bool menu = c == L"#32768" || c == L"Microsoft.UI.Content.PopupWindowSiteBridge" || c == L"Xaml_WindowedPopupClass" ||
+                c == L"tooltips_class32" || ((GetWindowLongW(h, GWL_STYLE) & WS_POPUP) && (ex & WS_EX_TOPMOST));
+    if (!normal && !menu) return TRUE;
 
     Win w;
     w.hwnd = h;
     if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &w.rc, sizeof(w.rc)))) GetWindowRect(h, &w.rc);
-    if (w.rc.right - w.rc.left < 120 || w.rc.bottom - w.rc.top < 60) return TRUE;
+    w.popup = !normal || w.rc.right - w.rc.left < 120 || w.rc.bottom - w.rc.top < 60;
+    if (w.rc.right - w.rc.left < 20 || w.rc.bottom - w.rc.top < 14) return TRUE;
     w.mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(w.mon, &mi);
     w.full = IsZoomed(h) || (w.rc.left <= mi.rcMonitor.left && w.rc.top <= mi.rcMonitor.top &&
                              w.rc.right >= mi.rcMonitor.right && w.rc.bottom >= mi.rcMonitor.bottom);
+    if (w.popup) {
+        // a very big invisible helper window must not hide all snow
+        long long size = (long long)(w.rc.right - w.rc.left) * (w.rc.bottom - w.rc.top);
+        long long screen = (long long)(mi.rcMonitor.right - mi.rcMonitor.left) * (mi.rcMonitor.bottom - mi.rcMonitor.top);
+        if (size > screen * 6 / 10) return TRUE;
+        w.full = false;
+    }
     list.push_back(w);
     return TRUE;
 }
@@ -89,6 +109,7 @@ const float CELL = 4.0f;
 struct Flake {
     float x, y, vx, vy, r, phase;
     bool loose;  // snow that was shaken off, it falls fast and does not stick
+    unsigned char color;  // for rainbow mode
 };
 
 // random numbers that change smoothly, so snow has different height
@@ -104,8 +125,11 @@ static float noise(float x, unsigned seed) {
     return hash(i) + (hash(i + 1) - hash(i)) * t;
 }
 
+struct Speck { float x, depth, r; unsigned char color; };  // colored spot inside the snow
+
 // flat place where snow can lie
 struct Surface {
+    std::vector<Speck> specks;
     float left = 0, top = 0, width = 0;
     float maxScale = 1.0f;       // smaller things get less snow
     float heat = -1;             // seconds since the hot wire is on, -1 = no wire
@@ -140,7 +164,12 @@ struct Surface {
     }
 
     // add a small soft hill from one snowflake
-    void add(float x) {
+    void add(float x, unsigned char color) {
+        int at = (int)((x - left) / CELL);
+        if (cfg.rainbow && at >= 0 && at < (int)h.size() && open[at]) {
+            if (specks.size() >= 700) specks.erase(specks.begin() + rand() % specks.size());
+            specks.push_back({ x - left, h[at], rnd(4.0f, 8.0f), color });
+        }
         float sigma = rnd(5.0f, 15.0f), amount = SNOW_GROW * rnd(0.5f, 1.4f) * std::sqrt(maxScale);
         float center = (x - left) / CELL, s = sigma / CELL;
         int a = std::max(0, (int)(center - 3 * s)), b = std::min((int)h.size() - 1, (int)(center + 3 * s) + 1);
@@ -153,6 +182,11 @@ struct Surface {
     }
 
     void soften(float dt) {
+        // forget colors of snow that is not there anymore
+        specks.erase(std::remove_if(specks.begin(), specks.end(), [&](const Speck& s) {
+                         size_t i = (size_t)std::max(0.0f, s.x / CELL);
+                         return !cfg.rainbow || i >= h.size() || s.depth > h[i] + 2;
+                     }), specks.end());
         float k = std::min(0.25f, SNOW_SOFTNESS * dt);
         float prev = h[0];
         for (size_t i = 1; i + 1 < h.size(); i++) {
@@ -163,16 +197,19 @@ struct Surface {
     }
 };
 
-struct Ball { float x, y, vx, vy, r; };
-struct Splat { float x, y, r, age; unsigned seed; };
-static std::vector<Ball> balls;      // flying snowballs
-static std::vector<Splat> splats;    // marks on the screen
-static Ball inHand = {};             // snowball that we are making now
-static bool holding = false;
+struct Ball {
+    float x, y, vx, vy, r, angle, rest;  // rest = seconds it lies without moving
+    unsigned seed;                       // shape of the lumps
+    bool resting;
+};
+static std::vector<Ball> balls;
+static Ball inHand = {};           // ball that the mouse pushes or holds
+static bool holding = false;       // middle button is down
+static bool grabbing = false;      // left button holds a ball
 
 static void addLoose(std::vector<Flake>& flakes, float x, float y, float vx, float vy) {
-    if (flakes.size() > 2500) return;
-    flakes.push_back({ x, y, vx, vy, rnd(1.2f, 3.2f), 0, true });
+    if (flakes.size() > 3000) return;
+    flakes.push_back({ x, y, vx, vy, rnd(1.2f, 3.2f), 0, true, (unsigned char)(rand() % 7) });
 }
 
 // graphics
@@ -195,11 +232,14 @@ static bool initGraphics() {
     return SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), __uuidof(IDCompositionDevice), (void**)dcomp.ReleaseAndGetAddressOf()));
 }
 
+#include "fun.h"
+
 struct Overlay {
     HMONITOR mon = nullptr;
     RECT area = {}, work = {};
     HWND hwnd = nullptr;
     bool visible = false;
+    ULONGLONG coveredSince = 0;
     std::vector<Flake> flakes;
     Surface ground;
 
@@ -209,11 +249,37 @@ struct Overlay {
     ComPtr<IDCompositionVisual> visual;
     ComPtr<ID2D1RadialGradientBrush> flakeBrush;
     ComPtr<ID2D1LinearGradientBrush> snowBrush;
-    ComPtr<ID2D1SolidColorBrush> wireBrush;
+    ComPtr<ID2D1SolidColorBrush> wireBrush, paint;
+    ComPtr<ID2D1RadialGradientBrush> rainbow[7];
+    int madeColor = -1;
 
     ~Overlay() {
         target.Reset(); visual.Reset(); dc.Reset(); swap.Reset();
         if (hwnd) DestroyWindow(hwnd);
+    }
+
+    // soft round snowflake with size 1, later we only make it bigger
+    ComPtr<ID2D1RadialGradientBrush> softDot(unsigned c) {
+        D2D1_GRADIENT_STOP fs[] = { { 0.0f, rgb(c, 0.97f) }, { 0.55f, rgb(mix(c, 0xD8E6FF, 0.12f), 0.88f) },
+                                    { 1.0f, rgb(mix(c, 0xC8DCFF, 0.3f), 0.0f) } };
+        ComPtr<ID2D1GradientStopCollection> stops;
+        ComPtr<ID2D1RadialGradientBrush> brush;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(fs, 3, &stops)))
+            dc->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 1, 1),
+                                          stops.Get(), &brush);
+        return brush;
+    }
+
+    bool makeColors(int color) {
+        madeColor = color;
+        flakeBrush = softDot(color);
+        D2D1_GRADIENT_STOP ss[] = { { 0.0f, rgb(color, 0.98f) }, { 1.0f, rgb(mix(color, color == 0xFFFFFF ? 0xD1E3FA : 0x203050, color == 0xFFFFFF ? 1.0f : 0.18f), 0.98f) } };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        snowBrush.Reset();
+        if (SUCCEEDED(dc->CreateGradientStopCollection(ss, 2, &sc)))
+            dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1)),
+                                          sc.Get(), &snowBrush);
+        return flakeBrush && snowBrush;
     }
 
     bool create() {
@@ -258,19 +324,11 @@ struct Overlay {
         target->SetRoot(visual.Get());
         dcomp->Commit();
 
-        // soft round snowflake with size 1, later we only make it bigger
-        D2D1_GRADIENT_STOP fs[] = { { 0.0f, D2D1::ColorF(1, 1, 1, 0.97f) }, { 0.55f, D2D1::ColorF(0.96f, 0.98f, 1, 0.88f) },
-                                    { 1.0f, D2D1::ColorF(0.85f, 0.91f, 1, 0.0f) } };
-        ComPtr<ID2D1GradientStopCollection> fc, sc;
-        dc->CreateGradientStopCollection(fs, 3, &fc);
-        dc->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 1, 1),
-                                      fc.Get(), &flakeBrush);
-        D2D1_GRADIENT_STOP ss[] = { { 0.0f, D2D1::ColorF(1, 1, 1, 0.98f) }, { 1.0f, D2D1::ColorF(0.82f, 0.89f, 0.98f, 0.98f) } };
-        dc->CreateGradientStopCollection(ss, 2, &sc);
-        dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1)),
-                                      sc.Get(), &snowBrush);
+        for (int n = 0; n < 7; n++) rainbow[n] = softDot(RAINBOW[n]);
+        dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &paint);
+        if (!makeColors(cfg.rainbow ? 0xFFFFFF : cfg.color)) return false;
         dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &wireBrush);
-        return flakeBrush && snowBrush && wireBrush;
+        return rainbow[6] && wireBrush && paint;
     }
 
     void show(bool on) {
@@ -317,6 +375,19 @@ struct Overlay {
             snowBrush->SetStartPoint(D2D1::Point2F(0, high));
             snowBrush->SetEndPoint(D2D1::Point2F(0, std::max(low, high + 1)));
             dc->FillGeometry(path.Get(), snowBrush.Get());
+
+            if (cfg.rainbow && !s.specks.empty()) {  // colored layers, only inside the snow
+                dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), path.Get()), nullptr);
+                for (const Speck& p : s.specks) {
+                    int c = (int)(p.x / CELL);
+                    if (c < a || c > b) continue;
+                    dc->SetTransform(D2D1::Matrix3x2F::Scale(p.r * 1.8f, p.r) *
+                                     D2D1::Matrix3x2F::Translation(x0 + p.x, base(c) - 2.0f - p.depth));
+                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0, 0), 1, 1), rainbow[p.color].Get());
+                }
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+                dc->PopLayer();
+            }
         }
     }
 
@@ -346,28 +417,56 @@ struct Overlay {
         flakeBrush->SetOpacity(1.0f);
     }
 
-    void drawBalls() {
-        for (const Splat& s : splats) {
-            float fade = std::min(1.0f, (5.0f - s.age) / 2.0f);
-            drawDot(s.x, s.y, s.r * 1.1f, fade);
-            for (int i = 0; i < 14; i++) {
-                float a = noise((float)i, s.seed) * 6.28f, d = s.r * (0.5f + noise((float)i, s.seed + 3));
-                drawDot(s.x + std::cos(a) * d, s.y + std::sin(a) * d, s.r * (0.2f + 0.35f * noise((float)i, s.seed + 9)), fade);
-            }
-        }
-        auto ball = [&](const Ball& b) {
-            drawDot(b.x, b.y, b.r * 1.35f, 1.0f);
-            drawDot(b.x, b.y, b.r * 1.1f, 1.0f);
-            drawDot(b.x - b.r * 0.25f, b.y - b.r * 0.25f, b.r * 0.8f, 1.0f);
+    // lumpy snowball, the lumps and dents turn when it rolls
+    void drawBall(const Ball& b) {
+        static const int N = 16;  // static, so MSVC allows it in a lambda
+        unsigned c = cfg.rainbow ? 0xFFFFFF : cfg.color;
+        auto hash = [&](int i) { return noise((float)i, b.seed); };
+        auto point = [&](float a, float d) {
+            return D2D1::Point2F(b.x - area.left + std::cos(a + b.angle) * d, b.y - area.top + std::sin(a + b.angle) * d);
         };
-        for (const Ball& b : balls) ball(b);
-        if (holding) ball(inHand);
+        D2D1_POINT_2F p[N];
+        for (int i = 0; i < N; i++) p[i] = point(i * 6.2832f / N, b.r * (0.84f + 0.3f * hash(i)));
+        ComPtr<ID2D1PathGeometry> path;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(d2dFactory->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) return;
+        auto mid = [&](int i) { return D2D1::Point2F((p[i].x + p[(i + 1) % N].x) / 2, (p[i].y + p[(i + 1) % N].y) / 2); };
+        sink->BeginFigure(mid(N - 1), D2D1_FIGURE_BEGIN_FILLED);
+        for (int i = 0; i < N; i++) sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(p[i], mid(i)));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        paint->SetColor(rgb(mix(c, 0x9DB8DC, 0.35f), 1.0f));
+        dc->FillGeometry(path.Get(), paint.Get());
+
+        dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), path.Get()), nullptr);
+        float x = b.x - area.left, y = b.y - area.top;
+        paint->SetColor(rgb(c, 1.0f));  // light side, it does not turn
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - b.r * 0.18f, y - b.r * 0.22f), b.r * 0.92f, b.r * 0.92f), paint.Get());
+        for (int i = 0; i < 9; i++) {  // dents and lumps
+            D2D1_POINT_2F q = point(hash(i + 20) * 6.28f, b.r * (0.2f + 0.7f * hash(i + 40)));
+            float size = b.r * (0.08f + 0.16f * hash(i + 60));
+            paint->SetColor(rgb(mix(c, 0x86A4CE, 0.5f), 0.45f));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(q.x + size * 0.3f, q.y + size * 0.3f), size, size), paint.Get());
+            paint->SetColor(rgb(c, 0.95f));
+            dc->FillEllipse(D2D1::Ellipse(q, size * 0.85f, size * 0.85f), paint.Get());
+        }
+        dc->PopLayer();
+    }
+
+    void drawBalls() {
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        for (const Ball& b : balls) drawBall(b);
+        if ((holding || grabbing) && inHand.r > 0) drawBall(inHand);
     }
 
     bool draw(const std::vector<Surface*>& surfaces) {
+        int color = cfg.rainbow ? 0xFFFFFF : cfg.color;
+        if (color != madeColor && !makeColors(color)) return false;
         dc->BeginDraw();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        if (snowman.mon == mon || scarf.alive)  // before the snow, so snow covers his feet
+            drawSnowman(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
         for (Surface* s : surfaces) {
             if (s->heat >= 0) drawWire(*s);
             drawSurface(*s);
@@ -377,9 +476,10 @@ struct Overlay {
             float x = f.x - area.left, y = f.y - area.top;
             if (y < -10) continue;
             dc->SetTransform(D2D1::Matrix3x2F::Scale(f.r * cfg.size / 100.0f, f.r * cfg.size / 100.0f) * D2D1::Matrix3x2F::Translation(x, y));
-            dc->FillEllipse(e, flakeBrush.Get());
+            dc->FillEllipse(e, cfg.rainbow ? rainbow[f.color].Get() : flakeBrush.Get());
         }
         drawBalls();
+        drawFireworks(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         return SUCCEEDED(dc->EndDraw()) && SUCCEEDED(swap->Present(0, 0));
     }
@@ -390,7 +490,8 @@ static std::vector<std::unique_ptr<Overlay>> overlays;
 static std::map<HWND, Surface> onWindows;
 static std::map<unsigned long long, Surface> onThings;
 static float simTime = 0;
-static bool paused = false, rebuild = true;
+static std::atomic<bool> rebuild(true), quitting(false);
+static CRITICAL_SECTION frameLock;  // the snow runs in its own thread, so windows and menus never freeze it
 static POINT lastMouse;
 
 static BOOL CALLBACK MonitorProc(HMONITOR m, HDC, LPRECT, LPARAM) {
@@ -415,12 +516,17 @@ static void buildOverlays() {
 // snow can lie only where the desktop is above the edge, not another window.
 // The hot wire is visible on every part that is not covered by a window in front.
 static void updateOpen(Surface& s, const std::vector<Win>& wins, size_t self) {
-    size_t count = s.heat >= 0 ? std::min(self, wins.size()) : wins.size();
     for (size_t i = 0; i < s.h.size(); i++) {
-        POINT p = { (LONG)(s.left + std::min(i * CELL, s.width - 1)), (LONG)s.yAt((int)i) - 2 };
+        LONG x = (LONG)(s.left + std::min(i * CELL, s.width - 1)), y = (LONG)s.yAt((int)i);
+        LONG high = y - (LONG)s.h[i] - 3;
         bool open = s.solid[i] != 0;
-        for (size_t j = 0; j < count && open; j++)
-            if (j != self && PtInRect(&wins[j].rc, p)) open = false;
+        for (size_t j = 0; j < wins.size() && open; j++) {
+            if (j == self) continue;
+            const RECT& r = wins[j].rc;
+            if (x < r.left || x >= r.right) continue;
+            if (j < self) open = !(r.top < y + 3 && r.bottom > high);  // window in front
+            else if (s.heat < 0 && !wins[j].popup) open = !(y - 2 >= r.top && y - 2 < r.bottom);
+        }
         s.open[i] = open;
     }
 }
@@ -431,7 +537,7 @@ static void updateWindowSurfaces(const std::vector<Win>& wins, std::vector<Surfa
     for (auto& kv : onWindows) kv.second.alive = false;
     for (size_t k = 0; k < wins.size(); k++) {
         const Win& w = wins[k];
-        if (w.full) continue;
+        if (w.full || w.popup) continue;
         Surface& s = onWindows[w.hwnd];
         float l = (float)w.rc.left, t = (float)w.rc.top, width = (float)(w.rc.right - w.rc.left);
         float dx = l - s.left, dyMove = t - s.top;
@@ -490,7 +596,6 @@ static void updateThingSurfaces(const std::vector<Win>& wins, std::vector<Surfac
             s.dy[i] = t.dy[c];
             s.solid[i] = t.solid[c] && !steep;
         }
-        // taskbar is always on top, windows do not cover it
         updateOpen(s, taskbar ? std::vector<Win>() : wins, taskbar ? 0 : wins.size());
         out.push_back(&s);
     }
@@ -541,7 +646,7 @@ static void spawn(Overlay& o, float dt) {
         r = FLAKE_MIN_RADIUS + (FLAKE_MAX_RADIUS - FLAKE_MIN_RADIUS) * r * r;  // more small flakes than big ones
         float speed = (22 + r * 17 + rnd(-6, 6)) * FALL_SPEED;
         float y = first ? o.area.top - rnd(0, h) : o.area.top - rnd(5, 40);
-        o.flakes.push_back({ o.area.left + rnd(0, w), y, 0, speed, r, rnd(0, 6.28f), false });
+        o.flakes.push_back({ o.area.left + rnd(0, w), y, 0, speed, r, rnd(0, 6.28f), false, (unsigned char)(rand() % 7) });
     }
 }
 
@@ -581,7 +686,7 @@ static void moveFlakes(Overlay& o, const std::vector<Surface*>& surfaces, float 
                 if (s->ground && f.phase < 3.8f && overTaskbarIcon(surfaces, f.x)) continue;
                 float level = s->yAt(c) - s->h[c];
                 if (oldY <= level && f.y >= level) {
-                    if (s->heat < 0) s->add(f.x);  // the hot wire melts snow
+                    if (s->heat < 0) s->add(f.x, f.color);  // the hot wire melts snow
                     gone = true;
                     break;
                 }
@@ -592,98 +697,104 @@ static void moveFlakes(Overlay& o, const std::vector<Surface*>& surfaces, float 
     o.flakes.resize(kept);
 }
 
-static void splat(Overlay& o, const Ball& b, float x, float y) {
-    for (int i = 0; i < (int)(b.r * 2); i++)
-        addLoose(o.flakes, x + rnd(-b.r, b.r), y + rnd(-b.r, b.r), rnd(-220, 220), rnd(-260, 60));
-    splats.push_back({ x, y, b.r, 0, (unsigned)rand() });
+#include "balls.h"
+
+static Overlay* wantSnowman = nullptr;  // put a snowman on this screen
+static ULONGLONG showUntil = 0;         // fireworks show ends at this time
+
+static void updateSnowman(const std::vector<Overlay*>& active, const std::vector<Win>& wins, POINT mouse) {
+    if (wantSnowman && !snowman.alive) {
+        Overlay& o = *wantSnowman;
+        float w = (float)(o.work.right - o.work.left);
+        snowman.scale = dpiScale(o.hwnd);
+        snowman.x = o.work.left + rnd(0.15f, 0.85f) * w;
+        int c = std::max(0, std::min((int)o.ground.h.size() - 1, (int)((snowman.x - o.ground.left) / CELL)));
+        snowman.foot = o.ground.top - o.ground.h[c];  // on the taskbar or on the snow that is already there
+        snowman.shownY = snowman.foot + 3;
+        snowman.mon = o.mon;
+        snowman.scarf = brightColor();
+        snowman.alive = true;
+        snowman.armed = false;
+    }
+    wantSnowman = nullptr;
+    if (!snowman.alive) return;
+    for (Overlay* o : active) {
+        if (o->mon != snowman.mon) continue;
+        int c = std::max(0, std::min((int)o->ground.h.size() - 1, (int)((snowman.x - o->ground.left) / CELL)));
+        // if the snow under him is removed, he goes down
+        snowman.shownY = std::max(snowman.foot, o->ground.top - o->ground.h[c]) + 3;
+        snowman.visible = true;
+        POINT feet = { (LONG)snowman.x, (LONG)(snowman.shownY - 30) };
+        for (const Win& w : wins)
+            if (PtInRect(&w.rc, feet)) snowman.visible = false;  // behind a window
+        bool near_ = touchesSnowman((float)mouse.x, (float)mouse.y, 8);
+        if (!near_) snowman.armed = true;
+        else if (snowman.armed && !holding && !grabbing) crumbleSnowman(o->flakes);
+    }
 }
 
-// Hold Ctrl + Alt + left mouse button to make a snowball, release to throw it
-static void snowballs(const std::vector<Overlay*>& active, const std::vector<Surface*>& surfaces, POINT from, POINT mouse, float dt) {
-    static float vx = 0, vy = 0;
-    if (dt > 0) {
-        float k = std::min(1.0f, dt * 18);
-        vx += ((mouse.x - from.x) / dt - vx) * k;
-        vy += ((mouse.y - from.y) / dt - vy) * k;
+static void newYear(const std::vector<Overlay*>& active, float dt) {
+    static int doneYear = 0;
+    static float wait = 0;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    if (t.wMonth == 1 && t.wDay == 1 && t.wHour == 0 && t.wMinute < 5 && doneYear != t.wYear) {
+        doneYear = t.wYear;
+        showUntil = GetTickCount64() + 180000;  // 3 minutes
     }
-    bool button = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    bool keys = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
-    if (cfg.balls && button && (holding || keys) && !picking) {
-        if (!holding) inHand.r = 5;
-        holding = true;
-        inHand.x = (float)mouse.x;
-        inHand.y = (float)mouse.y;
-        inHand.r = std::min(22.0f, inHand.r + 14 * dt);
-    } else if (holding) {
-        holding = false;
-        inHand.vx = std::max(-2500.0f, std::min(2500.0f, vx));
-        inHand.vy = std::max(-2500.0f, std::min(2500.0f, vy));
-        if (balls.size() < 20) balls.push_back(inHand);
-    }
-
-    for (size_t i = 0; i < balls.size();) {
-        Ball& b = balls[i];
-        float oldY = b.y;
-        b.vy += 900 * dt;
-        b.x += b.vx * dt;
-        b.y += b.vy * dt;
-        Overlay* o = nullptr;
-        for (Overlay* a : active)
-            if (b.x >= a->area.left && b.x < a->area.right) o = a;
-        bool hit = false;
-        if (!o) {  // left or right side of the screen
-            if (!active.empty()) {
-                o = active[0];
-                for (Overlay* a : active)
-                    if (std::fabs(b.x - (a->area.left + a->area.right) / 2) < std::fabs(b.x - (o->area.left + o->area.right) / 2)) o = a;
-                b.x = std::max((float)o->area.left, std::min((float)o->area.right, b.x));
-                splat(*o, b, b.x, b.y);
-            }
-            balls.erase(balls.begin() + i);
-            continue;
-        }
-        for (Surface* s : surfaces) {
-            int c = (int)((b.x - s->left) / CELL);
-            if (b.vy <= 0 || c < 0 || c >= (int)s->h.size() || !s->open[c] || s->heat > 2) continue;
-            float level = s->yAt(c) - s->h[c];
-            if (oldY + b.r <= level && b.y + b.r >= level) {
-                for (int n = 0; n < (int)b.r; n++) s->add(b.x + rnd(-b.r, b.r));
-                hit = true;
-                break;
-            }
-        }
-        if (b.y >= o->area.bottom - b.r) hit = true;
-        if (hit) {
-            splat(*o, b, b.x, std::min(b.y, (float)o->area.bottom - 4));
-            balls.erase(balls.begin() + i);
-        } else i++;
-    }
-    for (size_t i = 0; i < splats.size();) {
-        splats[i].age += dt;
-        if (splats[i].age > 5) splats.erase(splats.begin() + i); else i++;
+    wait -= dt;
+    if (GetTickCount64() > showUntil || wait > 0) return;
+    wait = rnd(0.15f, 0.5f);
+    for (Overlay* o : active) {
+        float w = (float)(o->area.right - o->area.left), h = (float)(o->area.bottom - o->area.top);
+        launchRocket(o->area.left + rnd(0.08f, 0.92f) * w, (float)o->work.bottom, o->area.top + rnd(0.1f, 0.45f) * h, brightColor());
     }
 }
 
 // one frame. returns false when there is nothing to draw and we can sleep
-static bool step(float dt) {
-    if (rebuild) buildOverlays();
+static bool step(float dt, const std::vector<Win>& wins) {
     POINT mouse, from = lastMouse;
     GetCursorPos(&mouse);
     lastMouse = mouse;
 
-    std::vector<Win> wins;
-    if (!paused) EnumWindows(EnumProc, (LPARAM)&wins);
+    if (!cfg.on) {  // snow is off: remove everything and sleep
+        onWindows.clear();
+        onThings.clear();
+        forgetBalls();
+        rockets.clear();
+        sparks.clear();
+        snowman.alive = scarf.alive = false;
+        for (auto& o : overlays) {
+            o->flakes.clear();
+            std::fill(o->ground.h.begin(), o->ground.h.end(), 0.0f);
+            o->show(false);
+        }
+        return false;
+    }
 
     std::vector<Overlay*> active;
     for (auto& o : overlays) {
-        bool covered = paused;
+        bool covered = false;
         for (const Win& w : wins)
             if (w.full && w.mon == o->mon) covered = true;
+        // a full screen app for 2 minutes: a snowman waits when it is closed
+        if (covered) {
+            if (!o->coveredSince) o->coveredSince = GetTickCount64();
+        } else {
+            if (o->coveredSince && GetTickCount64() - o->coveredSince >= 120000) wantSnowman = o.get();
+            o->coveredSince = 0;
+        }
         if (covered) { o->show(false); o->flakes.erase(std::remove_if(o->flakes.begin(), o->flakes.end(),
                         [](const Flake& f) { return f.loose; }), o->flakes.end()); }
         else active.push_back(o.get());
     }
-    if (active.empty()) return false;
+    if (active.empty()) {
+        nearForPush = false;
+        EnterCriticalSection(&ballLock);
+        ballSpots.clear();  // clicks go to the full screen app
+        LeaveCriticalSection(&ballLock);
+        return false;
+    }
 
     simTime += dt;
     std::vector<Surface*> surfaces;
@@ -696,7 +807,11 @@ static bool step(float dt) {
         surfaces.push_back(&o->ground);
     }
     for (Surface* s : surfaces) s->soften(dt);
-    snowballs(active, surfaces, from, mouse, dt);
+    updateSnowman(active, wins, mouse);
+    snowballs(active, surfaces, wins, from, mouse, dt);
+    newYear(active, dt);
+    updateFireworks(dt);
+    updateScarf(dt);
 
     for (Overlay* o : active) {
         std::vector<Surface*> here;
@@ -704,7 +819,7 @@ static bool step(float dt) {
             if (s->left < o->area.right && s->left + s->width > o->area.left &&
                 s->top >= o->area.top && s->top <= o->area.bottom)
                 here.push_back(s);
-        if (!holding) brush(*o, here, from, mouse);
+        if (!holding && !grabbing) brush(*o, here, from, mouse);
         spawn(*o, dt);
         moveFlakes(*o, here, dt);
         if (!o->draw(here)) rebuild = true;  // for example video driver restarted
@@ -718,20 +833,6 @@ const UINT WM_TRAY = WM_APP + 1;
 const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static NOTIFYICONDATAW nid = {};
 static UINT taskbarCreated;
-
-static HICON makeIcon() {
-    DWORD px[32 * 32] = {};
-    for (int i = 0; i < 6; i++) {
-        float a = i * 3.14159f / 3;
-        for (float d = 0; d < 14; d += 0.5f) {
-            int x = (int)(16 + std::cos(a) * d), y = (int)(16 + std::sin(a) * d);
-            for (int oy = 0; oy < 2; oy++)
-                for (int ox = 0; ox < 2; ox++) px[(y + oy) * 32 + x + ox] = 0xFF60C8FF;
-        }
-    }
-    BYTE mask[32 * 4] = {};
-    return CreateIcon(GetModuleHandleW(nullptr), 32, 32, 1, 32, mask, (BYTE*)px);
-}
 
 static bool autostartOn() {
     return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"DesktopSnow", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
@@ -754,7 +855,10 @@ static HANDLE appMutex;
 static bool updating = false;
 static bool silentCheck = false;  // automatic check, do not show messages
 static int checkTries = 0;
-const UINT_PTR CHECK_TIMER = 1;
+// window inside settings: 0 none, 1 checking, 2 new version, 3 newest, 4 failed, 5 downloading
+static int updDialog = 0;
+const UINT_PTR CHECK_TIMER = 1, PICK_TIMER = 2;
+const UINT WM_REOPEN = WM_APP + 9;
 
 static int ask(const wchar_t* key, UINT flags) {
     return MessageBoxW(nullptr, tr(key), tr(L"tray"), flags | MB_TOPMOST | MB_SETFOREGROUND);
@@ -765,8 +869,43 @@ static void updateTip() {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+const int HOTKEY_ID = 1;
+
+static void toggleSnow() {
+    cfg.on = !cfg.on;
+    saveSettings();
+}
+
+// returns false if another program already uses this combination
+static bool registerHotkey() {
+    UnregisterHotKey(updateWindow, HOTKEY_ID);
+    BYTE key = LOBYTE(cfg.hotkey), flags = HIBYTE(cfg.hotkey);
+    if (!key || !(flags & (HOTKEYF_CONTROL | HOTKEYF_ALT))) return true;  // need Ctrl or Alt
+    UINT mods = MOD_NOREPEAT;
+    if (flags & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
+    if (flags & HOTKEYF_CONTROL) mods |= MOD_CONTROL;
+    if (flags & HOTKEYF_ALT) mods |= MOD_ALT;
+    return RegisterHotKey(updateWindow, HOTKEY_ID, mods, key) != 0;
+}
+
+static std::wstring hotkeyText() {
+    BYTE key = LOBYTE(cfg.hotkey), flags = HIBYTE(cfg.hotkey);
+    if (!key || !(flags & (HOTKEYF_CONTROL | HOTKEYF_ALT))) return L"";
+    wchar_t name[64] = L"";
+    LONG scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16;
+    if (flags & HOTKEYF_EXT) scan |= 1 << 24;
+    GetKeyNameTextW(scan, name, 64);
+    std::wstring t;
+    if (flags & HOTKEYF_CONTROL) t += L"Ctrl+";
+    if (flags & HOTKEYF_ALT) t += L"Alt+";
+    if (flags & HOTKEYF_SHIFT) t += L"Shift+";
+    return t + name;
+}
+
 static void startCheck() {
-    if (updating) return;
+    if (updating && !silentCheck) return;
+    updDialog = 1;
+    if (updating) { silentCheck = false; return; }  // automatic check is running, show its result
     updating = true;
     CloseHandle(CreateThread(nullptr, 0, checkThread, nullptr, 0, nullptr));
 }
@@ -780,38 +919,31 @@ static void reopenSettings() {
 }
 
 static void showMenu(HWND h) {
-    HMENU m = CreatePopupMenu(), langs = CreatePopupMenu();
-    std::vector<std::wstring> codes = langList();
-    AppendMenuW(langs, MF_STRING | (chosenLang.empty() ? MF_CHECKED : 0), 99, tr(L"lang_auto"));
-    for (size_t i = 0; i < codes.size(); i++) {
-        std::map<std::wstring, std::wstring> t;
-        readLang(codes[i], t);
-        std::wstring name = t.count(L"name") ? t[L"name"] : codes[i];
-        AppendMenuW(langs, MF_STRING | (chosenLang == codes[i] ? MF_CHECKED : 0), 100 + i, name.c_str());
-    }
-    AppendMenuW(m, MF_STRING | (paused ? MF_CHECKED : 0), 1, tr(L"pause"));
-    AppendMenuW(m, MF_STRING, 2, tr(L"settings"));
+    HMENU m = CreatePopupMenu();
+    std::wstring onText = std::wstring(tr(L"menu_snow")) + L"\t" + hotkeyText();
+    AppendMenuW(m, MF_STRING | (cfg.on ? MF_CHECKED : 0), 1, onText.c_str());
+    AppendMenuW(m, MF_STRING, 2, tr(L"menu_settings"));
     AppendMenuW(m, MF_STRING, 5, tr(L"clear"));
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)langs, tr(L"language"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 7, tr(L"exit"));
+    applyMenuTheme();
     POINT p;
     GetCursorPos(&p);
     SetForegroundWindow(h);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, nullptr);
-    DestroyMenu(m);  // also removes the language submenu
-    if (cmd == 1) paused = !paused;
+    DestroyMenu(m);
+    if (cmd == 1) toggleSnow();
+    if (settingsWnd) InvalidateRect(settingsWnd, nullptr, FALSE);
     if (cmd == 2) openSettings();
     if (cmd == 5) {
+        EnterCriticalSection(&frameLock);
         onWindows.clear();
         onThings.clear();
-        balls.clear();
-        splats.clear();
+        forgetBalls();
         for (auto& o : overlays) std::fill(o->ground.h.begin(), o->ground.h.end(), 0.0f);
+        LeaveCriticalSection(&frameLock);
     }
     if (cmd == 7) PostQuitMessage(0);
-    if (cmd == 99) { setLang(L""); updateTip(); reopenSettings(); }
-    if (cmd >= 100 && cmd - 100 < (int)codes.size()) { setLang(codes[cmd - 100]); updateTip(); reopenSettings(); }
 }
 
 // Windows notification near the clock
@@ -832,6 +964,12 @@ static void autoCheck(HWND h) {
     CloseHandle(CreateThread(nullptr, 0, checkThread, nullptr, 0, nullptr));
 }
 
+static void showUpdate(int what) {
+    updDialog = what;
+    openSettings();
+    if (settingsWnd) InvalidateRect(settingsWnd, nullptr, FALSE);
+}
+
 static void onChecked(WPARAM result) {
     if (silentCheck) {
         silentCheck = updating = false;
@@ -840,13 +978,7 @@ static void onChecked(WPARAM result) {
         if (result == 0 && checkTries < 5) SetTimer(updateWindow, CHECK_TIMER, 60000, nullptr);
         return;
     }
-    if (result == 2 && ask(L"up_ask", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-        CloseHandle(CreateThread(nullptr, 0, downloadThread, nullptr, 0, nullptr));
-        return;
-    }
-    if (result == 1) ask(L"up_latest", MB_ICONINFORMATION);
-    if (result == 0) ask(L"up_fail", MB_ICONWARNING);
-    updating = false;
+    showUpdate(result == 2 ? 2 : result == 1 ? 3 : 4);
 }
 
 static void onDownloaded(WPARAM ok) {
@@ -854,10 +986,7 @@ static void onDownloaded(WPARAM ok) {
         CloseHandle(appMutex);  // so the new program can start
         ShellExecuteW(nullptr, L"open", exePath().c_str(), nullptr, exeDir().c_str(), SW_SHOWNORMAL);
         PostQuitMessage(0);
-    } else {
-        ask(L"up_fail", MB_ICONWARNING);
-        updating = false;
-    }
+    } else showUpdate(4);
 }
 
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -869,11 +998,67 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         onChecked(2);
         return 0;
     }
+    if (msg == WM_HOTKEY && wp == HOTKEY_ID) {
+        toggleSnow();
+        if (settingsWnd) InvalidateRect(settingsWnd, nullptr, FALSE);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == PICK_TIMER) {
+        if (picking) pickStep();
+        if (!picking) KillTimer(h, PICK_TIMER);
+        return 0;
+    }
+    if (msg == WM_REOPEN) { reopenSettings(); return 0; }
+    // Windows changed light / dark mode
+    if (msg == WM_SETTINGCHANGE && lp && !wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") && cfg.theme == 0) {
+        reopenSettings();
+        return 0;
+    }
     if (msg == WM_CHECKED) { onChecked(wp); return 0; }
     if (msg == WM_DOWNLOADED) { onDownloaded(wp); return 0; }
     if (msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA)) rebuild = true;
     if (msg == taskbarCreated && taskbarCreated) Shell_NotifyIconW(NIM_ADD, &nid);  // explorer restarted, add the icon again
     return DefWindowProcW(h, msg, wp, lp);
+}
+
+// all snow work happens here, menus and settings live in the main thread
+static DWORD WINAPI snowThread(void*) {
+    LARGE_INTEGER freq, prev, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&prev);
+    ULONGLONG lastTop = 0;
+    while (!quitting) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        QueryPerformanceCounter(&now);
+        float dt = std::min(0.05f, (float)(now.QuadPart - prev.QuadPart) / freq.QuadPart);
+        prev = now;
+
+        if (rebuild) {
+            EnterCriticalSection(&frameLock);
+            buildOverlays();
+            LeaveCriticalSection(&frameLock);
+        }
+        std::vector<Win> wins;
+        if (cfg.on) EnumWindows(EnumProc, (LPARAM)&wins);  // outside the lock, it talks to other windows
+        EnterCriticalSection(&frameLock);
+        bool drawing = step(dt, wins);
+        LeaveCriticalSection(&frameLock);
+
+        if (drawing) {
+            if (GetTickCount64() - lastTop > 1000) {
+                lastTop = GetTickCount64();
+                for (auto& o : overlays)
+                    SetWindowPos(o->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+            }
+            if (FAILED(DwmFlush())) Sleep(15);  // wait for next monitor frame, this makes it smooth
+        } else {
+            // full screen or snow is off. Messages wake us, so Windows never thinks we hang
+            MsgWaitForMultipleObjectsEx(0, nullptr, cfg.on ? 500 : 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+    overlays.clear();
+    return 0;
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
@@ -906,47 +1091,31 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = makeIcon();
+    nid.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                  GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     lstrcpynW(nid.szTip, tr(L"tray"), 128);
     updateWindow = main;
+    InitializeCriticalSection(&frameLock);
+    InitializeCriticalSection(&ballLock);
     Shell_NotifyIconW(NIM_ADD, &nid);
-    // check for new version 10 seconds after start (not for local test builds)
-    if (std::wstring(APP_VERSION) != L"v0.0.0") SetTimer(main, CHECK_TIMER, 10000, nullptr);
+    // check for new version a few seconds after start
+    SetTimer(main, CHECK_TIMER, 5000, nullptr);
     GetCursorPos(&lastMouse);
     startThings();
 
-    LARGE_INTEGER freq, prev, now;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&prev);
-    ULONGLONG lastTop = 0;
-    MSG msg = {};
-    while (msg.message != WM_QUIT) {
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) break;
-            if (settingsWnd && IsDialogMessageW(settingsWnd, &msg)) continue;
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if (msg.message == WM_QUIT) break;
-
-        QueryPerformanceCounter(&now);
-        float dt = std::min(0.05f, (float)(now.QuadPart - prev.QuadPart) / freq.QuadPart);
-        prev = now;
-
-        if (picking) pickStep();
-        if (step(dt)) {
-            if (GetTickCount64() - lastTop > 1000) {
-                lastTop = GetTickCount64();
-                for (auto& o : overlays)
-                    SetWindowPos(o->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            if (FAILED(DwmFlush())) Sleep(15);  // wait for next monitor frame, this makes it smooth
-        } else {
-            // full screen or pause: only check 2 times per second
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, picking ? 30 : 500, QS_ALLINPUT);
-        }
+    registerHotkey();
+    CloseHandle(CreateThread(nullptr, 0, hookThread, nullptr, 0, &hookThreadId));
+    HANDLE snow = CreateThread(nullptr, 0, snowThread, nullptr, 0, nullptr);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
+    if (settingsWnd) DestroyWindow(settingsWnd);
+    quitting = true;
+    PostThreadMessageW(hookThreadId, WM_QUIT, 0, 0);
+    WaitForSingleObject(snow, 3000);
+    CloseHandle(snow);
     Shell_NotifyIconW(NIM_DELETE, &nid);
-    overlays.clear();
     return 0;
 }

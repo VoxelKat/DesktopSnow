@@ -40,7 +40,11 @@ exit /b 0</Command>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ResourceCompile Include="app.rc" />
     <ClInclude Include="config.h" />
+    <ClInclude Include="gui.h" />
+    <ClInclude Include="balls.h" />
+    <ClInclude Include="fun.h" />
     <ClInclude Include="settings.h" />
     <ClInclude Include="things.h" />
     <ClInclude Include="ui.h" />

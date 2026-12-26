@@ -10,16 +10,20 @@ Windows 10 and 11.
 
 ## Download
 
-Get [SnowSetup.exe](https://github.com/VoxelKat/DesktopSnow/releases/latest/download/SnowSetup.exe) and run it. That's all.
+Get [SnowSetup.exe](https://github.com/VoxelKat/DesktopSnow/releases/latest/download/SnowSetup.exe) and run it. It asks where to install and which shortcuts you want. That's all.
 
 Windows may say it is not safe, because I don't have a digital signature.
 Press "More info" and "Run anyway". The code is all here if you want to check it.
 
-Right click the snowflake near the clock and open Settings. You can change snow amount, speed, size, wind and more.
+Right click the snowflake near the clock and open Settings. Language and your own translations are there too. You can change snow amount, speed, size, wind and more.
 There is also "Check for updates".
 
-Snow also lies on desktop icons and taskbar icons.
-Hold Ctrl + Alt and the left mouse button to make a snowball, then release to throw it.
+Snow also lies on desktop icons.
+Press Ctrl + Alt + S to turn the snow off or on (you can change the keys in Settings).
+Hold the mouse wheel button and move over the snow to roll a snowball. Grab it with the left button to throw it.
+You can pick any snow color or turn on rainbow snow. Light and dark theme are there too.
+Watch a movie in full screen for a while and maybe someone will wait for you on the taskbar.
+And come at midnight on New Year :)
 If you don't want snow on some program, add it to the list in Settings. Its window gets a hot wire.
 
 ## Your language

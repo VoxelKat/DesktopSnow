@@ -9,12 +9,14 @@ if exist "%VSWHERE%" for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -pro
 
 if defined VSDIR (
   call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
-  cl /nologo /utf-8 /std:c++17 /O2 /EHsc /MT main.cpp /Fe:Snow.exe /link /SUBSYSTEM:WINDOWS
+  rc /nologo /fo app.res app.rc
+  if errorlevel 1 goto fail
+  cl /nologo /utf-8 /std:c++17 /O2 /EHsc /MT main.cpp app.res /Fe:Snow.exe /link /SUBSYSTEM:WINDOWS
   if errorlevel 1 goto fail
   del main.obj
-  cl /nologo /utf-8 /std:c++17 /O2 /EHsc /MT setup.cpp /Fe:SnowSetup.exe /link /SUBSYSTEM:WINDOWS
+  cl /nologo /utf-8 /std:c++17 /O2 /EHsc /MT setup.cpp app.res /Fe:SnowSetup.exe /link /SUBSYSTEM:WINDOWS
   if errorlevel 1 goto fail
-  del setup.obj
+  del setup.obj app.res
   goto ok
 )
 
@@ -23,9 +25,11 @@ if errorlevel 1 (
   echo Compiler not found. See README.md
   goto fail
 )
-g++ -std=c++17 -O2 -municode -mwindows -static main.cpp -o Snow.exe -ld2d1 -ld3d11 -ldxgi -ldcomp -lwinhttp -ldwmapi -lole32 -loleaut32 -lcomctl32 -lshlwapi -lshell32 -lgdi32 -ladvapi32 -luuid -ldxguid
+windres app.rc -O coff -o app.res
 if errorlevel 1 goto fail
-g++ -std=c++17 -O2 -municode -mwindows -static setup.cpp -o SnowSetup.exe -lwinhttp -lshell32 -lole32 -ladvapi32 -luuid
+g++ -std=c++17 -O2 -municode -mwindows -static main.cpp app.res -o Snow.exe -ld2d1 -ld3d11 -ldxgi -ldcomp -lwinhttp -ldwmapi -lole32 -loleaut32 -lcomctl32 -lshlwapi -luxtheme -lgdiplus -lshell32 -lgdi32 -ladvapi32 -luuid -ldxguid
+if errorlevel 1 goto fail
+g++ -std=c++17 -O2 -municode -mwindows -static setup.cpp app.res -o SnowSetup.exe -lwinhttp -lshell32 -lole32 -ladvapi32 -lgdiplus -ldwmapi -lgdi32 -luuid
 if errorlevel 1 goto fail
 
 :ok
