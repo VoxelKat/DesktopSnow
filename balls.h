@@ -56,7 +56,7 @@ static void publishBalls(const std::vector<Overlay*>& active) {
     ballSpots.clear();
     for (const Ball& b : balls)
         for (const Overlay* o : active)
-            if (b.x >= o->area.left && b.x < o->area.right) ballSpots.push_back({ b.x, b.y, b.kind == 1 ? b.r + 24 : b.r });
+            if (b.kind != 3 && b.x >= o->area.left && b.x < o->area.right) ballSpots.push_back({ b.x, b.y, b.kind == 1 ? b.r + 24 : b.r });
     LeaveCriticalSection(&ballLock);
 }
 
@@ -115,16 +115,95 @@ const float REST_LIFE = 60;     // seconds a ball lies before it falls apart
 const size_t MAX_BALLS = 30;
 static bool wantShot = false;  // the snowman will answer
 
-// the ball of the snowman flies slowly, so it can be caught. It goes through everything
+// add this snowman and his neighbours to the war
+static void joinWar(const Made& first) {
+    war = true;
+    float x = first.x, near_ = 700 * snowman.scale;
+    for (Made& m : made)
+        if (!m.war && m.visible && std::fabs(m.x - x) < near_) {
+            m.war = true;
+            m.next = rnd(0.4f, 1.8f);
+        }
+}
+
+// Balls of snowmen. They go through windows, only snowmen stop them
 static bool moveEnemy(Ball& b, float dt) {
     b.rest += dt;
-    b.vy += 220 * dt;
+    float oldX = b.x, oldY = b.y;
+    b.vy += (b.kind == 3 ? 500 : 220) * dt;
     b.x += b.vx * dt;
     b.y += b.vy * dt;
     b.angle += b.vx * dt / b.r;
-    for (auto& o : overlays)
-        if (b.x >= o->area.left && b.x < o->area.right && b.y < o->area.bottom) return b.rest < 6;
-    return false;
+    Overlay* o = nullptr;
+    for (auto& a : overlays)
+        if (b.x >= a->area.left && b.x < a->area.right && b.y < a->area.bottom) o = a.get();
+    if (!o || b.rest > 6) return false;
+
+    int steps = 1 + (int)(std::hypot(b.x - oldX, b.y - oldY) / 8);
+    for (int s = 1; s <= steps; s++) {
+        float x = oldX + (b.x - oldX) * s / steps, y = oldY + (b.y - oldY) * s / steps;
+        int i = madeAt(x, y, b.r * 0.6f, b.kind == 3 ? b.owner : 0);
+        if (i >= 0) {  // friendly fire is on
+            made[i].hits++;
+            if (b.kind == 1 && snowman.alive) joinWar(made[i]);  // the war starts
+            if (made[i].hits >= 5) breakMade(i, b.vx, o->flakes);
+            b.x = x;
+            b.y = y;
+            return false;
+        }
+        if (b.kind == 3 && b.owner && touchesSnowman(x, y, b.r * 0.6f)) {
+            if (++manHits >= 15) crumbleSnowman(o->flakes);
+            b.x = x;
+            b.y = y;
+            return false;
+        }
+    }
+    return true;
+}
+
+static void warThrow(float x, float y, float tx, float ty, float r, unsigned owner) {
+    float dist = std::hypot(tx - x, ty - y), T = 0.6f + dist / 1100, miss = 25 * snowman.scale + dist * 0.09f;
+    Ball b = {};
+    b.x = x;
+    b.y = y;
+    b.r = r;
+    b.vx = (tx + rnd(-miss, miss) - x) / T;
+    b.vy = (ty + rnd(-miss, miss) - y) / T - 250 * T;
+    b.seed = (unsigned)rand() + 1;
+    b.kind = 3;
+    b.owner = owner;
+    balls.push_back(b);
+}
+
+static void updateWar(float dt) {
+    static float next = 1;
+    if (!war) return;
+    std::vector<int> fighters;
+    for (int i = 0; i < (int)made.size(); i++)
+        if (made[i].war && made[i].visible) fighters.push_back(i);
+    if (!snowman.alive || fighters.empty()) {  // the war is over
+        war = false;
+        manHits = 0;
+        for (Made& m : made) { m.war = false; m.hits = 0; }
+        return;
+    }
+    if (!snowman.visible) return;
+    joinWar(made[fighters[0]]);  // new neighbours help too
+    float k = snowman.scale;
+    for (int i : fighters) {
+        Made& m = made[i];
+        m.next -= dt;
+        if (m.next > 0) continue;
+        m.next = rnd(1.2f, 2.5f);
+        float high = m.foot - m.r[0] * 1.6f - m.r[1] * 1.6f;
+        warThrow(m.x, high, snowman.x, snowman.shownY - 45 * k, std::max(6.0f, m.r[2] * 0.6f), m.seed);
+    }
+    next -= dt;
+    if (next <= 0) {
+        next = rnd(0.9f, 1.6f);
+        const Made& t = made[fighters[rand() % fighters.size()]];
+        warThrow(snowman.x, snowman.shownY - 62 * k, t.x, t.foot - t.r[0] * 1.5f - t.r[1] * 0.8f, 10 * k, 0);
+    }
 }
 
 // did a thrown ball fly past the snowman without a hit?
@@ -141,7 +220,7 @@ static void watchMiss(Ball& b, HMONITOR mon) {
 // returns false when the ball is broken
 static bool moveBall(Ball& b, float dt, const std::vector<Overlay*>& active, const std::vector<Surface*>& surfaces,
                      const std::vector<Win>& wins) {
-    if (b.kind == 1) return moveEnemy(b, dt);
+    if (b.kind == 1 || b.kind == 3) return moveEnemy(b, dt);
     Overlay* o = nullptr;
     for (Overlay* a : active)
         if (b.x >= a->area.left && b.x < a->area.right) o = a;
@@ -269,7 +348,7 @@ static void push(const std::vector<Surface*>& surfaces, float x, float y, float 
         if (it.seed == pushed && std::fabs(x - it.x) <= it.r + 30 && std::fabs(y - it.y) <= it.r + 30) b = &it;
     if (!b)
         for (Ball& it : balls)
-            if (it.kind != 1 && std::hypot(x - it.x, y - it.y) <= it.r + 10) b = &it;
+            if (it.kind != 1 && it.kind != 3 && std::hypot(x - it.x, y - it.y) <= it.r + 10) b = &it;
     if (!b) {
         pushed = 0;
         if (!nearSnow(surfaces, x, y)) return;
@@ -349,7 +428,7 @@ static void snowballs(const std::vector<Overlay*>& active, const std::vector<Sur
     // ball under the mouse, newest first
     auto under = [&]() {
         for (int i = (int)balls.size() - 1; i >= 0; i--)
-            if (std::hypot(mouse.x - balls[i].x, mouse.y - balls[i].y) <= balls[i].r + (balls[i].kind == 1 ? 28 : 10))
+            if (balls[i].kind != 3 && std::hypot(mouse.x - balls[i].x, mouse.y - balls[i].y) <= balls[i].r + (balls[i].kind == 1 ? 28 : 10))
                 return i;
         return -1;
     };
@@ -400,18 +479,24 @@ static void snowballs(const std::vector<Overlay*>& active, const std::vector<Sur
             balls.erase(balls.begin() + i);
         }
     }
-    while (balls.size() > MAX_BALLS) {  // the oldest one goes
-        crumble(active, balls[0]);
-        balls.erase(balls.begin());
+    // too many: the oldest one goes (war balls do not count)
+    size_t count = 0;
+    for (const Ball& b : balls) count += b.kind != 3;
+    for (size_t i = 0; i < balls.size() && count > MAX_BALLS;) {
+        if (balls[i].kind == 3) { i++; continue; }
+        crumble(active, balls[i]);
+        balls.erase(balls.begin() + i);
+        count--;
     }
     buildSnowman(wins);
+    updateWar(dt);
 
     static float wait = 0;  // the snowman throws back
     wait = std::max(0.0f, wait - dt);
     bool flying = grabbing && inHand.kind;
     for (const Ball& b : balls)
         if (b.kind == 1) flying = true;
-    if (wantShot && snowman.alive && !flying && wait <= 0) {
+    if (wantShot && snowman.alive && !war && !flying && wait <= 0) {
         const float T = 1.8f;  // seconds to reach the mouse
         Ball b = {};
         b.x = snowman.x;

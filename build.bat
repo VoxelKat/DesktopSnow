@@ -27,7 +27,7 @@ if errorlevel 1 (
 )
 windres app.rc -O coff -o app.res
 if errorlevel 1 goto fail
-g++ -std=c++17 -O2 -municode -mwindows -static main.cpp app.res -o Snow.exe -ld2d1 -ld3d11 -ldxgi -ldcomp -lwinhttp -ldwmapi -lole32 -loleaut32 -lcomctl32 -lshlwapi -luxtheme -lgdiplus -lshell32 -lgdi32 -ladvapi32 -luuid -ldxguid
+g++ -std=c++17 -O2 -municode -mwindows -static main.cpp app.res -o Snow.exe -ld2d1 -ld3d11 -ldxgi -ldcomp -lwinhttp -ldwmapi -lole32 -loleaut32 -lcomctl32 -lshlwapi -luxtheme -lgdiplus -lshell32 -lgdi32 -ladvapi32 -luuid -ldxguid -lbcrypt -lcomdlg32
 if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -municode -mwindows -static setup.cpp app.res -o SnowSetup.exe -lwinhttp -lshell32 -lole32 -ladvapi32 -lgdiplus -ldwmapi -lgdi32 -luuid
 if errorlevel 1 goto fail

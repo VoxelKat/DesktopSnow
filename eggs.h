@@ -7,11 +7,35 @@ struct Made {
     RECT rc;              // where that window was
     unsigned seed;
     bool visible;
+    int hits;    // war damage
+    bool war;
+    float next;  // seconds to the next throw
 };
 static std::vector<Made> made;
 const size_t MAX_MADE = 10;
 static float flagTime = 0;  // the snowman gave up
 static float aurora = 0;    // seconds of northern lights left
+static float skyGlow = 0, skyTime = 0;  // northern lights on New Year's Eve
+static bool war = false;    // snowman war
+static int manHits = 0;
+
+// 31 December all day and 1 January until 5 in the morning
+static bool northernDay() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return (t.wMonth == 12 && t.wDay == 31) || (t.wMonth == 1 && t.wDay == 1 && t.wHour < 5);
+}
+
+static void updateSky(float dt) {
+    bool day = northernDay();
+    if (!day && !cfg.northern) {  // next year it is on again
+        cfg.northern = 1;
+        saveSettings();
+    }
+    float want = day && cfg.northern ? 1.0f : 0.0f;
+    skyGlow += std::max(-dt / 3, std::min(dt / 3, want - skyGlow));
+    skyTime += dt;
+}
 
 // the bucket that flies off his head
 struct Bucket { float x, y, vx, vy, angle, size, age; };
@@ -27,27 +51,6 @@ static void crumbleMade(const Made& m, std::vector<Flake>& flakes) {
     }
 }
 
-// a snowball breaks him, the bucket flies on the way the ball was going
-static bool hitMade(float x, float y, float r, float vx, std::vector<Flake>& flakes) {
-    for (size_t i = 0; i < made.size(); i++) {
-        const Made& m = made[i];
-        if (!m.visible) continue;
-        float cy = m.foot - m.r[0] * 0.85f;
-        for (int p = 0; p < 3; p++) {
-            if (p) cy -= (m.r[p - 1] + m.r[p]) * 0.75f;
-            if (std::hypot(x - m.x, y - cy) > m.r[p] + r) continue;
-            float h = std::max(7.0f, m.r[2]);
-            float top = m.foot - m.r[0] * 1.6f - m.r[1] * 1.5f - m.r[2] * 0.75f;  // about the head
-            float side = std::fabs(vx) > 30 ? (vx > 0 ? 1.0f : -1.0f) : (rand() % 2 ? 1.0f : -1.0f);
-            buckets.push_back({ m.x, top - h, side * 1500, -520, 0, h, 0 });
-            crumbleMade(m, flakes);
-            made.erase(made.begin() + i);
-            return true;
-        }
-    }
-    return false;
-}
-
 static void updateBuckets(float dt) {
     for (size_t i = 0; i < buckets.size();) {
         Bucket& k = buckets[i];
@@ -59,6 +62,37 @@ static void updateBuckets(float dt) {
         if (k.age > 6) buckets.erase(buckets.begin() + i);  // long gone from the screen
         else i++;
     }
+}
+
+// is this point on the body of a handmade snowman? returns his number or -1
+static int madeAt(float x, float y, float r, unsigned skip) {
+    for (int i = 0; i < (int)made.size(); i++) {
+        const Made& m = made[i];
+        if (!m.visible || m.seed == skip) continue;
+        float cy = m.foot - m.r[0] * 0.85f;
+        for (int p = 0; p < 3; p++) {
+            if (p) cy -= (m.r[p - 1] + m.r[p]) * 0.75f;
+            if (std::hypot(x - m.x, y - cy) <= m.r[p] + r) return i;
+        }
+    }
+    return -1;
+}
+
+static void breakMade(int i, float vx, std::vector<Flake>& flakes) {
+    const Made& m = made[i];
+    float h = std::max(7.0f, m.r[2]);
+    float top = m.foot - m.r[0] * 1.6f - m.r[1] * 1.5f - m.r[2] * 0.75f;  // about the head
+    float side = std::fabs(vx) > 30 ? (vx > 0 ? 1.0f : -1.0f) : (rand() % 2 ? 1.0f : -1.0f);
+    buckets.push_back({ m.x, top - h, side * 1500, -520, 0, h, 0 });
+    crumbleMade(m, flakes);
+    made.erase(made.begin() + i);
+}
+
+// a thrown snowball breaks him, the bucket flies on the way the ball was going
+static bool hitMade(float x, float y, float r, float vx, std::vector<Flake>& flakes) {
+    int i = madeAt(x, y, r, 0);
+    if (i >= 0) breakMade(i, vx, flakes);
+    return i >= 0;
 }
 
 // he falls apart if his window moves or closes. Other easter eggs do not touch him
@@ -152,15 +186,15 @@ static void drawFlag(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b, float left
 }
 
 static void drawAurora(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b, float width, float height) {
-    if (aurora <= 0) return;
-    float fade = std::min(1.0f, std::min(aurora / 4, (30 - aurora) / 3));
+    float fade = skyGlow * 0.85f, time = skyTime;
+    if (aurora > 0) fade = std::max(fade, std::min(1.0f, std::min(aurora / 4, (30 - aurora) / 3)));
     if (fade <= 0) return;
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     const unsigned colors[3] = { 0x3CFFA0, 0x45D0FF, 0xB86BFF };
     for (int band = 0; band < 3; band++)
         for (float x = 0; x < width; x += 12) {
-            float y = height * (0.02f + 0.06f * band) + std::sin(x * 0.006f + aurora * (0.7f + band * 0.3f)) * height * 0.04f;
-            float len = height * (0.08f + 0.14f * noise(x / 70 + aurora * 0.6f, 100 + band));
+            float y = height * (0.02f + 0.06f * band) + std::sin(x * 0.006f + time * (0.7f + band * 0.3f)) * height * 0.04f;
+            float len = height * (0.08f + 0.14f * noise(x / 70 + time * 0.6f, 100 + band));
             for (int part = 0; part < 4; part++) {
                 b->SetColor(rgb(colors[band], fade * (0.13f - 0.03f * part)));
                 dc->FillRectangle(D2D1::RectF(x, y + len * part / 4, x + 12, y + len * (part + 1) / 4), b);

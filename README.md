@@ -20,6 +20,8 @@ There is also "Check for updates".
 
 Snow also lies on desktop icons.
 Press Ctrl + Alt + S to turn the snow off or on (you can change the keys in Settings).
+You can also install a version from a file (the small folder button next to "Check for updates").
+
 Hold the mouse wheel button and move over the snow to roll a snowball. Grab it with the left button to throw it.
 You can pick any snow color or turn on rainbow snow. Light and dark theme are there too.
 Watch a movie in full screen for a while and maybe someone will wait for you on the taskbar.

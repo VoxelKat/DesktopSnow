@@ -74,20 +74,10 @@ static DWORD WINAPI checkThread(void*) {
     return 0;
 }
 
-// download Snow.zip and unpack it to a temp folder (tar.exe is part of Windows 10/11)
-static bool downloadAndUnpack(const std::wstring& path) {
-    wchar_t temp[MAX_PATH], sys[MAX_PATH];
-    GetTempPathW(MAX_PATH, temp);
+// unpack a zip next to itself (tar.exe is part of Windows 10/11)
+static bool unpack(const std::wstring& zip) {
+    wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
-    updateDir = std::wstring(temp) + L"SnowUpdate" + std::to_wstring(GetTickCount64());
-    if (!CreateDirectoryW(updateDir.c_str(), nullptr)) return false;
-    std::wstring zip = updateDir + L"\\Snow.zip";
-    HANDLE f = CreateFileW(zip.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    bool ok = httpsGet(L"github.com", path, nullptr, f);
-    CloseHandle(f);
-    if (!ok) return false;
-
     std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf \"" + zip + L"\" -C \"" + updateDir + L"\"";
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
@@ -97,6 +87,20 @@ static bool downloadAndUnpack(const std::wstring& path) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return code == 0;
+}
+
+// download Snow.zip and unpack it to a temp folder
+static bool downloadAndUnpack(const std::wstring& path) {
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    updateDir = std::wstring(temp) + L"SnowUpdate" + std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(updateDir.c_str(), nullptr)) return false;
+    std::wstring zip = updateDir + L"\\Snow.zip";
+    HANDLE f = CreateFileW(zip.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    bool ok = httpsGet(L"github.com", path, nullptr, f);
+    CloseHandle(f);
+    return ok && unpack(zip);
 }
 
 static DWORD WINAPI downloadThread(void*) {

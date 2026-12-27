@@ -10,6 +10,9 @@ static bool pickReady = false, paletteOpen = false, capturingKeys = false;
 static int page = 0, listScroll = 0, langScroll = 0;
 static bool langOpen = false;
 static float hue = 0, sat = 0, val = 1;
+#ifdef _MSC_VER
+#pragma comment(lib, "comdlg32.lib")
+#endif
 static const int SET_W = 740, SET_H = 510, SIDE = 190;
 
 // dark or light: from settings, "auto" follows Windows
@@ -85,30 +88,87 @@ static void languageList() {
     }
 }
 
-static void closeUpdate() {
-    updDialog = 0;
-    updating = false;
-}
-
-// update messages inside the window
-static void updateDialog() {
+// warning before installing from a file, "No" is the big button
+static void fileDialog() {
     gui.regions.clear();  // nothing behind can be clicked
     Gdiplus::SolidBrush dim(ui::Color(150, 0, 0, 0));
     gui.g->FillRectangle(&dim, 0, 0, SET_W, SET_H);
-    ui::RectF box(SET_W / 2 - 200.0f, SET_H / 2 - 90.0f, 400, 180);
+    ui::RectF box(SET_W / 2 - 220.0f, SET_H / 2 - 130.0f, 440, 260);
     gui.box(box, 14, gui.t.card);
     gui.frame(box, 14, gui.t.line);
-    const wchar_t* keys[] = { L"up_checking", L"up_ask", L"up_latest", L"up_fail", L"up_loading" };
-    gui.text(ui::RectF(box.X + 24, box.Y + 26, box.Width - 48, 80), tr(keys[updDialog - 1]), 15, gui.t.text, false, 1, true);
-    float y = box.Y + 122;
-    if (updDialog == 2) {
-        gui.button(ui::RectF(box.X + 60, y, 130, 36), tr(L"no"), false, [] { closeUpdate(); });
-        gui.button(ui::RectF(box.X + 210, y, 130, 36), tr(L"yes"), true, [] {
-            updDialog = 5;
-            CloseHandle(CreateThread(nullptr, 0, downloadThread, nullptr, 0, nullptr));
-        });
-    } else if (updDialog == 3 || updDialog == 4)
-        gui.button(ui::RectF(box.X + 135, y, 130, 36), L"OK", true, [] { closeUpdate(); });
+    gui.text(ui::RectF(box.X + 24, box.Y + 22, box.Width - 48, 70), tr(L"up_warn"), 15, gui.t.text, false, 1, true);
+    const wchar_t* key = fileTrust == 1 ? L"up_warn_ok" : fileTrust == 0 ? L"up_warn_bad" : L"up_warn_offline";
+    ui::Color color = fileTrust == 1 ? ui::Color(255, 60, 180, 110) : fileTrust == 0 ? ui::Color(255, 232, 90, 90) : ui::Color(255, 232, 150, 50);
+    gui.text(ui::RectF(box.X + 24, box.Y + 108, box.Width - 48, 72), tr(key), 13, color, true, 1, true);
+    float y = box.Y + 200;
+    gui.button(ui::RectF(box.X + 70, y, 140, 38), tr(L"yes"), false, [] {
+        askFile = false;
+        installNow();
+    });
+    gui.button(ui::RectF(box.X + 230, y, 140, 38), tr(L"no"), true, [] {
+        askFile = false;
+        setUpdate(UP_IDLE);
+    });
+}
+
+static void chooseFile() {
+    wchar_t path[1024] = L"";
+    OPENFILENAMEW f = { sizeof(f) };
+    f.hwndOwner = gui.hwnd;
+    f.lpstrFilter = L"Desktop Snow (*.zip, *.exe)\0*.zip;*.exe\0";
+    f.lpstrFile = path;
+    f.nMaxFile = 1024;
+    f.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&f)) startFile(path);
+}
+
+// check button (it changes color and text) and the small "from file" button next to it
+static void updateButtons(float x, float y) {
+    ui::RectF main(x, y, 428, 40), side(x + 431, y, 49, 40);
+    ui::Color fill = gui.t.accent;
+    std::wstring label = tr(L"update");
+    if (upState == UP_CHECKING) label = tr(L"up_checking");
+    if (upState == UP_LOADING) label = tr(L"up_loading");
+    if (upState == UP_FILE_WAIT) label = tr(L"up_file_check");
+    if (upState == UP_LATEST) { label = tr(L"up_latest"); fill = ui::Color(255, 46, 164, 92); }
+    if (upState == UP_NEW) { label = std::wstring(tr(L"up_get")) + L" " + newTag; fill = ui::Color(255, 232, 138, 36); }
+    if (upState == UP_FILE_READY) {
+        label = fileVersion.empty() ? std::wstring(tr(L"up_install_file")) : std::wstring(tr(L"up_get")) + L" " + fileVersion;
+        fill = ui::Color(255, 232, 138, 36);
+    }
+    if (upState == UP_FAIL || upState == UP_FILE_BAD) { label = tr(failText); fill = ui::Color(255, 214, 72, 72); }
+
+    // one button cut in two parts
+    Gdiplus::GraphicsPath whole;
+    ui::roundPath(whole, ui::RectF(x, y, 480, 40), 8);
+    gui.g->SetClip(&whole);
+    Gdiplus::SolidBrush a(fill), b(gui.t.accent);
+    gui.g->FillRectangle(&a, main);
+    gui.g->FillRectangle(&b, side);
+    Gdiplus::SolidBrush light(ui::Color(35, 255, 255, 255));
+    if (gui.hover(main) && !updateBusy()) gui.g->FillRectangle(&light, main);
+    if (gui.hover(side)) gui.g->FillRectangle(&light, side);
+    gui.g->ResetClip();
+    gui.text(main, label, 14, ui::Color(255, 255, 255, 255), true, 1);
+
+    // folder picture
+    float fx = side.X + 13, fy = side.Y + 11;
+    gui.box(ui::RectF(fx, fy, 11, 7), 2, ui::Color(255, 232, 170, 60));
+    gui.box(ui::RectF(fx, fy + 3, 23, 16), 2, ui::Color(255, 255, 208, 100));
+    gui.box(ui::RectF(fx + 4, fy + 14, 15, 5), 2, ui::Color(255, 70, 150, 230));
+
+    gui.click(main, [] {
+        if (upState == UP_NEW) startDownload();
+        else if (upState == UP_FILE_READY) askFile = true;
+        else startCheck();
+    });
+    gui.click(side, [] { if (!updateBusy()) chooseFile(); });
+    if (gui.hover(side)) {
+        ui::RectF tip(x + 310, y - 36, 170, 28);
+        gui.box(tip, 7, gui.t.back);
+        gui.frame(tip, 7, gui.t.accent);
+        gui.text(tip, tr(L"up_file"), 13, gui.t.text, false, 1);
+    }
 }
 
 static void sliderRow(int n, float y) {
@@ -175,14 +235,15 @@ static void paintPalette(float x, float y) {
         cfg.color = (int)colorFromHsv(hue, sat, val);
     }, [] { saveSettings(); });
     gui.button(ui::RectF(bx, y + 80, bw, 34), tr(L"s_white"), false, [] {
-        cfg.color = 0xFFFFFF;
+        cfg.color = SNOW_WHITE;
         hsvFromColor(cfg.color);
         saveSettings();
     });
 }
 
 static void lookPage() {
-    card(64, paletteOpen ? 270.0f : 100.0f);
+    float extra = northernDay() ? 32.0f : 0.0f;
+    card(64, (paletteOpen ? 270.0f : 100.0f) + extra);
     float x = SIDE + 40.0f;
     gui.text(ui::RectF(x, 76, 200, 34), tr(L"s_color_label"), 14, gui.t.text);
     ui::RectF swatch(x + 250, 79, 28, 28);
@@ -191,9 +252,10 @@ static void lookPage() {
     gui.frame(swatch, 14, gui.t.off, 1.5f);
     gui.button(ui::RectF(x + 292, 76, 188, 34), tr(paletteOpen ? L"s_hide" : L"s_color"), false, [] { paletteOpen = !paletteOpen; });
     switchRow(122, L"s_rainbow", &cfg.rainbow);
-    if (paletteOpen) paintPalette(x, 164);
+    if (extra > 0) switchRow(154, L"s_aurora", &cfg.northern);
+    if (paletteOpen) paintPalette(x, 164 + extra);
 
-    float y = paletteOpen ? 350.0f : 180.0f;
+    float y = (paletteOpen ? 350.0f : 180.0f) + extra;
     card(y, 96);
     gui.text(ui::RectF(x, y + 12, 300, 24), tr(L"s_theme"), 14, gui.t.text);
     const wchar_t* names[] = { L"theme_auto", L"theme_light", L"theme_dark" };
@@ -264,10 +326,17 @@ static void generalPage() {
     });
     gui.text(ui::RectF(x, 268, 480, 36), tr(L"s_langhelp"), 12, gui.t.soft, false, 0, true);
 
-    card(324, 104);
-    gui.text(ui::RectF(x, 334, 480, 24), std::wstring(tr(L"s_version")) + L" " + APP_VERSION, 13, gui.t.soft);
-    gui.button(ui::RectF(x, 368, 480, 40), tr(L"update"), true, [] { startCheck(); });
-    gui.button(ui::RectF(x, 442, 480, 36), tr(L"s_reset"), false, [] {
+    card(322, 118);
+    std::wstring mark = versionMark;  // "SNOWVERSION:v1.2.3|", used here so it stays inside the exe
+    std::wstring version = std::wstring(tr(L"s_version")) + L" " + mark.substr(12, mark.size() - 13);
+    if (selfTrust == 0) version += std::wstring(L" (") + tr(L"modified") + L")";
+    gui.text(ui::RectF(x, 328, 480, 24), version, 13, gui.t.soft);
+    gui.toggle(x, 354, 480, tr(L"up_toggle"), cfg.autoUpdate != 0, [] {
+        cfg.autoUpdate = !cfg.autoUpdate;
+        saveSettings();
+    });
+    updateButtons(x, 392);
+    gui.button(ui::RectF(x, 450, 480, 36), tr(L"s_reset"), false, [] {
         EnterCriticalSection(&frameLock);
         Settings fresh;
         fresh.exclude = cfg.exclude;
@@ -306,7 +375,7 @@ static void paintSettings() {
     else if (page == 2) funPage();
     else generalPage();
     if (langOpen && page == 3) languageList();
-    if (updDialog) updateDialog();
+    if (askFile) fileDialog();
 }
 
 static void stopPicking() {
@@ -365,7 +434,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_DESTROY) {
         picking = capturingKeys = langOpen = false;
-        if (updDialog >= 2 && updDialog <= 4) closeUpdate();
+        askFile = false;
+        if (upState == UP_FILE_READY) setUpdate(UP_IDLE);
         settingsWnd = nullptr;
         gui.dragging = nullptr;
         return 0;

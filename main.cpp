@@ -25,6 +25,7 @@
 #include "lang.h"
 #include "update.h"
 #include "settings.h"
+#include "verify.h"
 #include "things.h"
 #include "gui.h"
 
@@ -201,9 +202,10 @@ struct Ball {
     float x, y, vx, vy, r, angle, rest;  // rest = seconds it lies without moving
     unsigned seed;                       // shape of the lumps
     bool resting;
-    int kind;              // 0 normal, 1 thrown by the snowman, 2 caught from him
+    int kind;              // 0 normal, 1 thrown by the snowman, 2 caught from him, 3 snowman war
     bool thrown, passed;   // passed = it flew close to the snowman
     unsigned on;           // seed of the ball under this one
+    unsigned owner;        // war: who threw it, 0 = snowman with the scarf
 };
 static std::vector<Ball> balls;
 static Ball inHand = {};           // ball that the mouse pushes or holds
@@ -277,7 +279,7 @@ struct Overlay {
     bool makeColors(int color) {
         madeColor = color;
         flakeBrush = softDot(color);
-        D2D1_GRADIENT_STOP ss[] = { { 0.0f, rgb(color, 0.98f) }, { 1.0f, rgb(mix(color, color == 0xFFFFFF ? 0xD1E3FA : 0x203050, color == 0xFFFFFF ? 1.0f : 0.18f), 0.98f) } };
+        D2D1_GRADIENT_STOP ss[] = { { 0.0f, rgb(color, 0.98f) }, { 1.0f, rgb(mix(color, color == SNOW_WHITE ? 0xC6DCF8 : 0x203050, color == SNOW_WHITE ? 1.0f : 0.18f), 0.98f) } };
         ComPtr<ID2D1GradientStopCollection> sc;
         snowBrush.Reset();
         if (SUCCEEDED(dc->CreateGradientStopCollection(ss, 2, &sc)))
@@ -330,7 +332,7 @@ struct Overlay {
 
         for (int n = 0; n < 7; n++) rainbow[n] = softDot(RAINBOW[n]);
         dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &paint);
-        if (!makeColors(cfg.rainbow ? 0xFFFFFF : cfg.color)) return false;
+        if (!makeColors(cfg.rainbow ? SNOW_WHITE : cfg.color)) return false;
         dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &wireBrush);
         return rainbow[6] && wireBrush && paint;
     }
@@ -424,8 +426,8 @@ struct Overlay {
     // lumpy snowball, the lumps and dents turn when it rolls
     void drawBall(const Ball& b) {
         static const int N = 16;  // static, so MSVC allows it in a lambda
-        unsigned c = cfg.rainbow ? 0xFFFFFF : cfg.color;
-        if (b.kind) c = mix(c, 0x7FC8FF, 0.4f);  // the snowman's ball is a bit blue
+        unsigned c = cfg.rainbow ? SNOW_WHITE : cfg.color;
+        if (b.kind == 1 || b.kind == 2 || (b.kind == 3 && !b.owner)) c = mix(c, 0x7FC8FF, 0.4f);  // the snowman's ball is a bit blue
         auto hash = [&](int i) { return noise((float)i, b.seed); };
         auto point = [&](float a, float d) {
             return D2D1::Point2F(b.x - area.left + std::cos(a + b.angle) * d, b.y - area.top + std::sin(a + b.angle) * d);
@@ -465,7 +467,7 @@ struct Overlay {
     }
 
     bool draw(const std::vector<Surface*>& surfaces) {
-        int color = cfg.rainbow ? 0xFFFFFF : cfg.color;
+        int color = cfg.rainbow ? SNOW_WHITE : cfg.color;
         if (color != madeColor && !makeColors(color)) return false;
         dc->BeginDraw();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -831,6 +833,7 @@ static bool step(float dt, const std::vector<Win>& wins) {
     }, wins);
     flagTime = std::max(0.0f, flagTime - dt);
     aurora = std::max(0.0f, aurora - dt);
+    updateSky(dt);
 
     for (Overlay* o : active) {
         std::vector<Surface*> here;
@@ -875,8 +878,13 @@ static bool updating = false;
 static bool silentCheck = false;  // automatic check, do not show messages
 static int checkTries = 0;
 static std::wstring toldTag;  // we show one notification for one version
-// window inside settings: 0 none, 1 checking, 2 new version, 3 newest, 4 failed, 5 downloading
-static int updDialog = 0;
+// what the update button shows
+enum { UP_IDLE, UP_CHECKING, UP_LATEST, UP_NEW, UP_FAIL, UP_LOADING, UP_FILE_WAIT, UP_FILE_READY, UP_FILE_BAD };
+static int upState = UP_IDLE;
+static const wchar_t* failText = L"up_fail_check";
+static bool askFile = false;  // warning before installing a file
+static ULONGLONG lastCheck = 0;
+const UINT_PTR STATE_TIMER = 3;
 const UINT_PTR CHECK_TIMER = 1, PICK_TIMER = 2;
 const UINT WM_REOPEN = WM_APP + 9;
 
@@ -922,13 +930,38 @@ static std::wstring hotkeyText() {
     return t + name;
 }
 
+static void setUpdate(int state) {
+    upState = state;
+    KillTimer(updateWindow, STATE_TIMER);
+    // green and red buttons go back to normal after 5 seconds
+    if (state == UP_LATEST || state == UP_FAIL || state == UP_FILE_BAD) SetTimer(updateWindow, STATE_TIMER, 5000, nullptr);
+    if (settingsWnd) InvalidateRect(settingsWnd, nullptr, FALSE);
+}
+
+static bool updateBusy() { return upState == UP_CHECKING || upState == UP_LOADING || upState == UP_FILE_WAIT; }
+
 static void startCheck() {
-    if (updating && !silentCheck) return;
-    updDialog = 1;
+    if (updateBusy()) return;
+    setUpdate(UP_CHECKING);
+    if (selfTrust < 0) CloseHandle(CreateThread(nullptr, 0, selfThread, nullptr, 0, nullptr));
     if (updating) { silentCheck = false; return; }  // automatic check is running, show its result
     updating = true;
     CloseHandle(CreateThread(nullptr, 0, checkThread, nullptr, 0, nullptr));
 }
+
+static void startDownload() {
+    setUpdate(UP_LOADING);
+    CloseHandle(CreateThread(nullptr, 0, downloadThread, nullptr, 0, nullptr));
+}
+
+static void startFile(const std::wstring& path) {
+    if (updateBusy()) return;
+    chosenFile = path;
+    setUpdate(UP_FILE_WAIT);
+    CloseHandle(CreateThread(nullptr, 0, fileThread, nullptr, 0, nullptr));
+}
+
+static void installNow();
 
 #include "ui.h"
 
@@ -978,50 +1011,81 @@ static void notifyUpdate() {
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 
+// first check soon after start, then once a day (the timer looks every half hour)
 static void autoCheck(HWND h) {
-    KillTimer(h, CHECK_TIMER);
-    if (updating) { SetTimer(h, CHECK_TIMER, 60000, nullptr); return; }
+    SetTimer(h, CHECK_TIMER, 30 * 60 * 1000, nullptr);
+    if (!cfg.autoUpdate || updating || updateBusy()) return;
+    if (lastCheck && GetTickCount64() - lastCheck < 24ULL * 60 * 60 * 1000) return;
     updating = silentCheck = true;
-    checkTries++;
     CloseHandle(CreateThread(nullptr, 0, checkThread, nullptr, 0, nullptr));
 }
 
-static void showUpdate(int what) {
-    updDialog = what;
-    openSettings();
-    if (settingsWnd) InvalidateRect(settingsWnd, nullptr, FALSE);
-}
-
 static void onChecked(WPARAM result) {
-    // next check: in one minute if there is no internet yet (PC just started), else in 3 hours
-    if (result != 0) checkTries = 0;
-    SetTimer(updateWindow, CHECK_TIMER, result == 0 && checkTries < 5 ? 60000 : 3 * 60 * 60 * 1000, nullptr);
+    updating = false;
+    if (result != 0) {
+        lastCheck = GetTickCount64();
+        checkTries = 0;
+    }
     if (silentCheck) {
-        silentCheck = updating = false;
-        if (result == 2 && toldTag != newTag) {
-            toldTag = newTag;
-            notifyUpdate();
+        silentCheck = false;
+        if (result == 2) {
+            if (toldTag != newTag) {
+                toldTag = newTag;
+                notifyUpdate();
+            }
+            if (upState == UP_IDLE) setUpdate(UP_NEW);
+        }
+        // no internet yet (PC just started): try again in one minute
+        if (result == 0) {
+            if (++checkTries < 5) SetTimer(updateWindow, CHECK_TIMER, 60000, nullptr);
+            else lastCheck = GetTickCount64();
         }
         return;
     }
-    showUpdate(result == 2 ? 2 : result == 1 ? 3 : 4);
+    failText = L"up_fail_check";
+    setUpdate(result == 2 ? UP_NEW : result == 1 ? UP_LATEST : UP_FAIL);
 }
 
-static void onDownloaded(WPARAM ok) {
-    if (ok && installUpdate()) {
+// put the new Snow.exe from updateDir in place and start it
+static void installNow() {
+    if (installUpdate()) {
         CloseHandle(appMutex);  // so the new program can start
         ShellExecuteW(nullptr, L"open", exePath().c_str(), nullptr, exeDir().c_str(), SW_SHOWNORMAL);
         PostQuitMessage(0);
-    } else showUpdate(4);
+    } else {
+        failText = L"up_fail";
+        setUpdate(UP_FAIL);
+    }
+}
+
+static void onDownloaded(WPARAM ok) {
+    if (ok) installNow();
+    else {
+        failText = L"up_fail";
+        setUpdate(UP_FAIL);
+    }
 }
 
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TRAY && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP)) { showMenu(h); return 0; }
     if (msg == WM_CLOSE) { PostQuitMessage(0); return 0; }  // the installer asks us to close
     if (msg == WM_TIMER && wp == CHECK_TIMER) { autoCheck(h); return 0; }
-    if (msg == WM_TRAY && LOWORD(lp) == NIN_BALLOONUSERCLICK && !updating) {  // click on notification
-        updating = true;
-        onChecked(2);
+    if (msg == WM_TRAY && LOWORD(lp) == NIN_BALLOONUSERCLICK) {  // click on notification
+        if (!updateBusy()) {
+            page = 3;
+            setUpdate(UP_NEW);
+            openSettings();
+        }
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == STATE_TIMER) { setUpdate(UP_IDLE); return 0; }
+    if (msg == WM_FILE_READY) {
+        failText = L"up_not_snow";
+        setUpdate(wp ? UP_FILE_READY : UP_FILE_BAD);
+        return 0;
+    }
+    if (msg == WM_SELF_CHECKED) {
+        if (settingsWnd) InvalidateRect(settingsWnd, nullptr, FALSE);
         return 0;
     }
     if (msg == WM_HOTKEY && wp == HOTKEY_ID) {
@@ -1126,6 +1190,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     Shell_NotifyIconW(NIM_ADD, &nid);
     // check for new version a few seconds after start
     SetTimer(main, CHECK_TIMER, 5000, nullptr);
+    CloseHandle(CreateThread(nullptr, 0, selfThread, nullptr, 0, nullptr));
     GetCursorPos(&lastMouse);
     startThings();
 

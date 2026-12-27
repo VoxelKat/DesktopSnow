@@ -28,5 +28,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           Compress-Archive -Path Snow.exe, lang -DestinationPath Snow.zip
-          gh release create $env:VERSION Snow.zip SnowSetup.exe --title $env:VERSION --generate-notes --target $env:GITHUB_SHA
+          gh release create $env:VERSION Snow.zip SnowSetup.exe Snow.exe --title $env:VERSION --generate-notes --target $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw "Release failed" }
