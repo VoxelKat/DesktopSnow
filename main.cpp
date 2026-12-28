@@ -761,6 +761,27 @@ static void newYear(const std::vector<Overlay*>& active, float dt) {
     }
 }
 
+// do the windows together hide the whole desktop of this screen? For example two windows side by side.
+// We check many points, a few are allowed to be empty because of thin gaps between windows
+static bool windowsCover(const Overlay& o, const std::vector<Win>& wins) {
+    const LONG STEP = 12;
+    int cols = (o.work.right - o.work.left + STEP / 2) / STEP;
+    int rows = (o.work.bottom - o.work.top + STEP / 2) / STEP;
+    int all = cols * rows, empty = 0;
+    for (int row = 0; row < rows; row++)
+        for (int col = 0; col < cols; col++) {
+            POINT p = { o.work.left + STEP / 2 + col * STEP, o.work.top + STEP / 2 + row * STEP };
+            bool inside = false;
+            for (const Win& w : wins)
+                if (!w.popup && PtInRect(&w.rc, p)) {
+                    inside = true;
+                    break;
+                }
+            if (!inside && ++empty * 100 > all) return false;  // more than 1% is free
+        }
+    return all > 0;
+}
+
 // one frame. returns false when there is nothing to draw and we can sleep
 static bool step(float dt, const std::vector<Win>& wins) {
     POINT mouse, from = lastMouse;
@@ -790,6 +811,7 @@ static bool step(float dt, const std::vector<Win>& wins) {
         bool covered = false;
         for (const Win& w : wins)
             if (w.full && w.mon == o->mon) covered = true;
+        if (!covered) covered = windowsCover(*o, wins);
         // a full screen app for 2 minutes: a snowman waits when it is closed
         if (covered) {
             if (!o->coveredSince) o->coveredSince = GetTickCount64();
