@@ -489,6 +489,8 @@ struct Overlay {
             dc->FillEllipse(e, cfg.rainbow || aurora > 0 ? rainbow[f.color].Get() : flakeBrush.Get());
         }
         drawBalls();
+        drawSleigh(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
+        drawGift(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
         drawFireworks(dc.Get(), paint.Get(), (float)area.left, (float)area.top);
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         return SUCCEEDED(dc->EndDraw()) && SUCCEEDED(swap->Present(0, 0));
@@ -748,9 +750,23 @@ static void newYear(const std::vector<Overlay*>& active, float dt) {
     static float wait = 0;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    if (t.wMonth == 1 && t.wDay == 1 && t.wHour == 0 && t.wMinute < 5 && doneYear != t.wYear) {
+    // if the screen with the gift was unplugged, the gift comes again
+    bool seen = false;
+    for (auto& o : overlays)
+        if (gift.x >= o->area.left && gift.x < o->area.right) seen = true;
+    if (!seen) gift.alive = false;
+    // 1 January, until somebody opens the gift. At midnight the sleigh brings it,
+    // later (PC was off, or a game was open) it already waits at the bottom
+    if (t.wMonth == 1 && t.wDay == 1 && cfg.giftYear != t.wYear && !gift.alive && !sleigh.on) {
+        POINT p;
+        GetCursorPos(&p);
+        Overlay* where = active[0];
+        for (Overlay* o : active)
+            if (o->mon == MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)) where = o;
+        float k = dpiScale(where->hwnd);
+        if (t.wHour == 0 && t.wMinute < 5 && doneYear != t.wYear) startSleigh(where->area, k);
+        else placeGift(where->work, k);
         doneYear = t.wYear;
-        showUntil = GetTickCount64() + 180000;  // 3 minutes
     }
     wait -= dt;
     if (GetTickCount64() > showUntil || wait > 0) return;
@@ -797,6 +813,7 @@ static bool step(float dt, const std::vector<Win>& wins) {
         flagTime = aurora = 0;
         rockets.clear();
         sparks.clear();
+        sleigh.on = gift.alive = false;
         snowman.alive = scarf.alive = false;
         for (auto& o : overlays) {
             o->flakes.clear();
@@ -843,8 +860,20 @@ static bool step(float dt, const std::vector<Win>& wins) {
     }
     for (Surface* s : surfaces) s->soften(dt);
     updateSnowman(active, wins, mouse);
+    for (Overlay* o : active)  // the gift waits if its screen has a full screen app
+        if (gift.x >= o->area.left && gift.x < o->area.right) {
+            if (updateGift(dt, surfaces, o->area, from, mouse, leftGrab)) {
+                showUntil = GetTickCount64() + 180000;  // fireworks for 3 minutes
+                SYSTEMTIME t;
+                GetLocalTime(&t);
+                cfg.giftYear = t.wYear;  // one gift in a year
+                saveSettings();
+            }
+            break;
+        }
     snowballs(active, surfaces, wins, from, mouse, dt);
     newYear(active, dt);
+    updateSleigh(dt);
     updateFireworks(dt);
     updateScarf(dt);
     updateBuckets(dt);

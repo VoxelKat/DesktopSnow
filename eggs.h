@@ -201,3 +201,215 @@ static void drawAurora(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b, float wi
             }
         }
 }
+
+// New Year: a sleigh flies over the screen and drops a gift. Take it with the left button
+// and throw it (or drop it from high), when it breaks the fireworks start
+struct Sleigh { bool on, dropped; float x, y, speed, dropX, end, k, time; };
+struct Gift {
+    bool alive, held, chute, thrown;
+    float x, y, vx, vy, angle, k, grabX, grabY, time;
+};
+static Sleigh sleigh = {};
+static Gift gift = {};
+const float GIFT_HALF = 18.0f;    // half of the box size
+const float GIFT_BREAK = 500.0f;  // a harder hit than this opens it
+
+// every PC gets its own colors, they are picked once and saved
+static void newGift(float x, float y, float k) {
+    if (!cfg.giftColor) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        cfg.giftColor = 1 + (int)(now.QuadPart % 100000);
+        saveSettings();
+    }
+    gift = {};
+    gift.alive = true;
+    gift.x = x;
+    gift.y = y;
+    gift.k = k;
+}
+
+// the gift already lies at the bottom of the screen
+static void placeGift(const RECT& work, float k) {
+    float w = (float)(work.right - work.left);
+    newGift(work.left + rnd(0.2f, 0.8f) * w, work.bottom - GIFT_HALF * k - 2, k);
+}
+
+static void startSleigh(const RECT& area, float k) {
+    float w = (float)(area.right - area.left), h = (float)(area.bottom - area.top);
+    sleigh = { true, false, area.left - 60 * k, area.top + h * 0.2f, (w + 320 * k) / 7, area.left + w * rnd(0.35f, 0.65f),
+               area.right + 260 * k, k, 0 };
+}
+
+static void updateSleigh(float dt) {
+    if (!sleigh.on) return;
+    sleigh.time += dt;
+    sleigh.x += sleigh.speed * dt;
+    if (!sleigh.dropped && sleigh.x >= sleigh.dropX) {
+        sleigh.dropped = true;
+        newGift(sleigh.x, sleigh.y + 25 * sleigh.k, sleigh.k);
+        gift.chute = true;
+    }
+    if (sleigh.x > sleigh.end) sleigh.on = false;
+}
+
+static void openGift(const RECT& area) {
+    const unsigned colors[4] = { 0xFF4D4D, 0xFFE433, 0x52D866, 0x45D0FF };
+    for (int i = 0; i < 3; i++) explode(gift.x, gift.y, colors[rand() % 4]);
+    float h = (float)(area.bottom - area.top);
+    for (int i = 0; i < 6; i++)
+        launchRocket(gift.x + rnd(-250, 250), gift.y, area.top + h * rnd(0.1f, 0.4f), colors[i % 4]);
+    gift.alive = gift.held = false;
+}
+
+// button = left button is down on something of ours. returns true when the gift breaks
+static bool updateGift(float dt, const std::vector<Surface*>& surfaces, const RECT& area, POINT from, POINT mouse, bool button) {
+    static bool was = false;
+    bool pressed = button && !was;
+    was = button;
+    if (!gift.alive || dt <= 0) return false;
+    Gift& g = gift;
+    float r = GIFT_HALF * g.k;
+    g.time += dt;
+    if (pressed && std::hypot(mouse.x - g.x, mouse.y - g.y) <= r + 12) {
+        g.held = true;
+        g.chute = false;
+        g.grabX = g.x - mouse.x;
+        g.grabY = g.y - mouse.y;
+        g.vx = g.vy = 0;
+    }
+    if (g.held) {
+        if (button) {
+            float part = std::min(1.0f, dt * 18);  // speed of the hand, for the throw
+            g.vx += ((mouse.x - from.x) / dt - g.vx) * part;
+            g.vy += ((mouse.y - from.y) / dt - g.vy) * part;
+            g.x = mouse.x + g.grabX;
+            g.y = mouse.y + g.grabY;
+            return false;
+        }
+        g.held = false;
+        g.thrown = true;
+        g.vx = std::max(-3000.0f, std::min(3000.0f, g.vx));
+        g.vy = std::max(-3000.0f, std::min(3000.0f, g.vy));
+    }
+
+    float oldY = g.y;
+    g.vy += 900 * dt;
+    if (g.chute) {  // it comes down slowly from the sleigh
+        g.vy = std::min(g.vy, 130.0f);
+        g.x += std::sin(g.time * 1.7f) * 25 * dt;
+    }
+    g.x += g.vx * dt;
+    g.y += g.vy * dt;
+
+    // sides and top of the screen
+    if (g.x < area.left + r || g.x > area.right - r) {
+        if (g.thrown && std::fabs(g.vx) > GIFT_BREAK) { openGift(area); return true; }
+        g.x = std::max(area.left + r, std::min(area.right - r, g.x));
+        g.vx *= -0.3f;
+    }
+    if (g.y < area.top + r && g.vy < 0) g.vy *= -0.3f;
+
+    bool landed = false;
+    if (g.vy > 0) {
+        float level = (float)area.bottom - 1;
+        for (const Surface* s : surfaces) {
+            int c = (int)((g.x - s->left) / CELL);
+            if (c < 0 || c >= (int)s->h.size() || !s->open[c]) continue;
+            float l = s->yAt(c) - s->h[c];
+            if (oldY + r <= s->yAt(c) + r * 0.9f && g.y + r >= l && l < level) level = l;
+        }
+        if (g.y + r >= level) {
+            if (g.thrown && std::hypot(g.vx, g.vy) > GIFT_BREAK) { openGift(area); return true; }
+            g.y = level - r;
+            g.vy = 0;
+            g.vx *= std::max(0.0f, 1 - 5.0f * dt);
+            if (std::fabs(g.vx) < 4) g.vx = 0;
+            g.chute = g.thrown = false;
+            landed = true;
+        }
+    }
+    if (landed) g.angle *= std::max(0.0f, 1 - 8 * dt);
+    else g.angle += g.vx * dt * 0.4f;
+    return false;
+}
+
+static void drawSleigh(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b, float left, float top) {
+    if (!sleigh.on) return;
+    float k = sleigh.k, x = sleigh.x - left, y = sleigh.y - top + std::sin(sleigh.time * 3) * 6 * k;
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    auto at = [&](float dx, float dy) { return D2D1::Point2F(x + dx * k, y + dy * k); };
+    auto dot = [&](float dx, float dy, float rx, float ry, unsigned c, float a = 1) {
+        b->SetColor(rgb(c, a));
+        dc->FillEllipse(D2D1::Ellipse(at(dx, dy), rx * k, ry * k), b);
+    };
+    auto line = [&](float x1, float y1, float x2, float y2, float wide, unsigned c) {
+        b->SetColor(rgb(c));
+        dc->DrawLine(at(x1, y1), at(x2, y2), b, wide * k);
+    };
+    for (int i = 0; i < 40; i++) {  // golden dust behind
+        float t = std::fmod(i * 0.137f + sleigh.time * 1.3f, 1.0f);
+        dot(-50 - t * 190, 16 + std::sin(i * 2.3f) * 16 * t, 2.6f * (1 - t), 2.6f * (1 - t), 0xFFE08A, 1 - t);
+    }
+    line(20, 4, 175, -2, 1.5f, 0xC9A04E);  // reins
+    for (int n = 0; n < 2; n++) {  // two reindeer
+        float dx = 90 + n * 70.0f, run = std::sin(sleigh.time * 11 + n * 2) * 9;
+        line(dx - 14, 8, dx - 20 - run, 27, 3.5f, 0x7A5230);
+        line(dx - 9, 8, dx - 9 + run, 28, 3.5f, 0x6B4628);
+        line(dx + 10, 8, dx + 10 - run, 28, 3.5f, 0x7A5230);
+        line(dx + 15, 8, dx + 21 + run, 26, 3.5f, 0x6B4628);
+        dot(dx, 4, 21, 10, 0x9A6A3C);
+        line(dx + 14, 0, dx + 24, -13, 7, 0x9A6A3C);
+        dot(dx + 28, -15, 9, 6.5f, 0x9A6A3C);
+        line(dx + 24, -20, dx + 20, -33, 2, 0xD9C29A);  // antlers
+        line(dx + 22, -26, dx + 28, -31, 2, 0xD9C29A);
+        line(dx + 21, -30, dx + 15, -35, 2, 0xD9C29A);
+        dot(dx + 30, -17, 1.4f, 1.4f, 0x201810);
+        dot(dx + 37, -14, 2.6f, 2.6f, n == 1 ? 0xFF3030 : 0x3A2418);
+    }
+    dot(-26, -8, 15, 14, 0x8A5A2A);  // bag with gifts
+    dot(0, -14, 11, 15, 0xC62828);   // the old man
+    dot(2, -30, 8, 8, 0xF2C6A0);
+    dot(5, -24, 8, 7, 0xFFFFFF);
+    line(-6, -36, 9, -36, 4, 0xFFFFFF);
+    line(1, -38, -10, -46, 6, 0xC62828);
+    dot(-11, -46, 3.2f, 3.2f, 0xFFFFFF);
+    b->SetColor(rgb(0xB3202A));  // the sleigh
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 42 * k, y - 8 * k, x + 26 * k, y + 18 * k), 11 * k, 11 * k), b);
+    line(-38, -3, 22, -3, 3, 0xFFD24A);
+    line(-28, 17, -28, 28, 3, 0xD9B45A);
+    line(10, 17, 10, 28, 3, 0xD9B45A);
+    line(-44, 28, 28, 28, 3.5f, 0xFFD24A);
+    line(28, 28, 38, 18, 3.5f, 0xFFD24A);
+}
+
+static void drawGift(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b, float left, float top) {
+    if (!gift.alive) return;
+    float k = gift.k, x = gift.x - left, y = gift.y - top, r = GIFT_HALF * k;
+    if (gift.chute) {  // small parachute
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        b->SetColor(rgb(0xD0D8E8));
+        for (int i = -1; i <= 1; i++)
+            dc->DrawLine(D2D1::Point2F(x, y - r), D2D1::Point2F(x + i * 30 * k, y - 58 * k), b, 1.2f * k);
+        for (int i = -2; i <= 2; i++) {
+            b->SetColor(rgb(i % 2 ? 0xFFFFFF : 0xE53935));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + i * 14 * k, y - 62 * k + i * i * 2.5f * k), 11 * k, 9 * k), b);
+        }
+    }
+    dc->SetTransform(D2D1::Matrix3x2F::Rotation(gift.angle) * D2D1::Matrix3x2F::Translation(x, y));
+    auto box = [&](float l, float t, float rr, float bt, unsigned c) {
+        b->SetColor(rgb(c));
+        dc->FillRectangle(D2D1::RectF(l, t, rr, bt), b);
+    };
+    const unsigned boxes[7] = { 0xE53935, 0x2E9E5B, 0x2F6BE0, 0x8E44C8, 0xF57C1F, 0xE8559A, 0x1FA8A0 };
+    const unsigned ribbons[4] = { 0xFFD24A, 0xFFFFFF, 0xC3D0E2, 0x9BF0FF };
+    unsigned main = boxes[cfg.giftColor % 7], ribbon = ribbons[cfg.giftColor / 7 % 4];
+    box(-r, -r * 0.7f, r, r, main);                                               // box
+    box(-r * 1.12f, -r, r * 1.12f, -r * 0.55f, mix(main, 0xFFFFFF, 0.15f));       // lid
+    box(-r * 0.18f, -r, r * 0.18f, r, ribbon);                                    // ribbon
+    box(-r, r * 0.05f, r, r * 0.35f, ribbon);
+    b->SetColor(rgb(ribbon));  // bow
+    for (float side = -1; side <= 1; side += 2)
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(side * r * 0.38f, -r * 1.22f), r * 0.36f, r * 0.24f), b, 3 * k);
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}

@@ -57,6 +57,9 @@ static void publishBalls(const std::vector<Overlay*>& active) {
     for (const Ball& b : balls)
         for (const Overlay* o : active)
             if (b.kind != 3 && b.x >= o->area.left && b.x < o->area.right) ballSpots.push_back({ b.x, b.y, b.kind == 1 ? b.r + 24 : b.r });
+    for (const Overlay* o : active)  // the mouse can take the gift too
+        if (gift.alive && gift.x >= o->area.left && gift.x < o->area.right)
+            ballSpots.push_back({ gift.x, gift.y, GIFT_HALF * gift.k + 8 });
     LeaveCriticalSection(&ballLock);
 }
 

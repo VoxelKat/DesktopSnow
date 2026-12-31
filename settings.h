@@ -14,6 +14,7 @@ struct Settings {
     int color = SNOW_WHITE; // snow color
     int autoUpdate = 1;  // look for new versions
     int northern = 1;    // northern lights on New Year's Eve
+    int giftYear = 0, giftColor = 0;  // New Year gift: when it was opened and its colors
     int theme = 0;        // 0 auto, 1 light, 2 dark
     int on = 1;          // snow is on
     int hotkey = 0x0653; // Ctrl + Alt + S
@@ -32,7 +33,8 @@ static const Field checks[] = { { L"icons", &cfg.icons, 0, 1 }, { L"taskbar", &c
                                { L"rainbow", &cfg.rainbow, 0, 1 },
                                { L"autoUpdate", &cfg.autoUpdate, 0, 1 }, { L"northern", &cfg.northern, 0, 1 } };
 static const Field hidden[] = { { L"on", &cfg.on, 0, 1 }, { L"hotkey", &cfg.hotkey, 0, 0xFFFF },
-                               { L"color", &cfg.color, 0, 0xFFFFFF }, { L"theme", &cfg.theme, 0, 2 } };
+                               { L"color", &cfg.color, 0, 0xFFFFFF }, { L"theme", &cfg.theme, 0, 2 },
+                               { L"giftYear", &cfg.giftYear, 0, 9999 }, { L"giftColor", &cfg.giftColor, 0, 100000 } };
 
 static void loadSettings() {
     auto read = [](const Field& f) {
